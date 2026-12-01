@@ -1,0 +1,23 @@
+// Kovar 多示例工作区清单（单文件零脚本治理）
+workspace "github.com/jihuayu/kovar-example" {
+    kovar: "0.4.0",
+    edition: "2026",
+
+    members: [
+        "01-admin-backend",
+        "02-ai-gateway",
+    ],
+
+    // 统一版本池：std.* 随工具链内建，领域扩展包按需声明
+    deps: {
+        sqlite: { pkg: "kovar.org/x/sqlite", version: "0.4.0" },
+        auth:   { pkg: "kovar.org/x/auth",   version: "0.4.0" },
+        script: { pkg: "kovar.org/kovar-script", version: "0.4.0" },
+    },
+
+    lints: {
+        tail_latency: .deny,      // 严禁持锁调用 @may_suspend (E0611)
+        security_taint: .deny,    // 严禁 SecretBytes 泄漏至日志/响应与动态拼接 SQL
+        implicit_import: .forbid, // 强制 import pkg.{sym} 或包前缀寻址 (BC-01)
+    },
+}

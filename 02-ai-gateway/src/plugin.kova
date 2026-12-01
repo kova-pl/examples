@@ -1,0 +1,39 @@
+package aigateway
+
+import kovar_script.{BytecodeSnapshot, ScriptVm, ScriptErr}
+import std.mem.{ArenaMgr, LimitMgr}
+
+@value pub enum PluginDecision {
+    Allow(ChatCompletionReq),
+    Reject(status_code: u16, reason: String),
+}
+
+// 微内核脚本插件宿主：使用预编译字节码快照 + LimitMgr(2MB) 硬内存上限隔离多租户脚本
+pub struct ScriptPluginChain {
+    compiled_snapshot: Frozen[BytecodeSnapshot],
+    per_run_quota_bytes: usize,
+}
+
+impl ScriptPluginChain {
+    pub fn compile_source(script_src: String, quota_bytes: usize) Result[ScriptPluginChain, ScriptErr] {
+        let snap = try BytecodeSnapshot.compile(script_src)
+        return Ok(ScriptPluginChain {
+            compiled_snapshot: snap.freeze(),
+            per_run_quota_bytes: quota_bytes,
+        })
+    }
+
+    // 执行请求前置治理（PII 脱敏、敏感词拦截、动态模型改写）
+    // 即使租户脚本写出死循环分配，LimitMgr 也会在 2MB 处立即触发局部 AllocErr 熔断，绝不影响网关主进程
+    pub fn eval_on_request(self, req: ChatCompletionReq, tenant_id: String) Result[PluginDecision, ScriptErr] {
+        let mut plugin_arena = ArenaMgr.create()
+        defer { plugin_arena.destroy() }
+
+        let mut capped_mgr = LimitMgr.wrap(mut plugin_arena, max_bytes: self.per_run_quota_bytes)
+
+        with (mem: capped_mgr) {
+            let mut vm = ScriptVm.from_snapshot(self.compiled_snapshot, fuel_limit: 50_000)
+            return vm.call_typed[PluginDecision]("on_chat_request", (req: req, tenant: tenant_id))
+        }
+    }
+}

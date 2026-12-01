@@ -1,0 +1,130 @@
+package admin
+
+import std.crypto.{SecretBytes, argon2id, blake3, ed25519}
+import std.encoding.{base64, json}
+import std.net.http.{HttpRequest, HttpResponse, HttpErr, Status}
+import std.rpc.Service
+import std.time.Duration
+import std.uuid.Uuid
+import x.auth.jwt
+
+// 强类型 TaskScope 上下文槽位：由认证中间件注入，下游 Handler 通过 context.get[AuthPrincipal]() 读取
+@value @context_value @derive(Debug)
+pub struct AuthPrincipal {
+    pub user_id: Uuid,
+    pub username: String,
+    pub role: Role,
+    pub session_id: Uuid,
+}
+
+@value @derive(Json)
+struct AccessClaims {
+    sub: Uuid,
+    usr: String,
+    role: Role,
+    sid: Uuid,
+    iat: i64,
+    exp: i64,
+}
+
+pub struct AuthService {
+    signing_key: ed25519.SigningKey,
+    verify_key: ed25519.VerifyingKey,
+    access_ttl: Duration,
+    refresh_ttl: Duration,
+}
+
+impl AuthService {
+    pub fn create(seed: SecretBytes, access_ttl: Duration, refresh_ttl: Duration) Result[AuthService, jwt.AuthErr] {
+        let kp = try ed25519.KeyPair.from_seed(seed)
+        return Ok(AuthService {
+            signing_key: kp.signing,
+            verify_key: kp.verifying,
+            access_ttl: access_ttl,
+            refresh_ttl: refresh_ttl,
+        })
+    }
+
+    // Argon2id 口令哈希（内存硬化抗 GPU 爆破，绑定 context.rng 生成随机盐）
+    pub fn hash_password(self, raw: SecretBytes) Result[String, argon2id.HashErr] {
+        let params = argon2id.Params { m_cost_kb: 19456, t_cost: 2, p_cost: 1 }
+        return argon2id.hash_encoded(raw, params)
+    }
+
+    @pure pub fn verify_password(self, raw: SecretBytes, encoded_hash: String) bool {
+        return argon2id.verify_encoded(raw, encoded_hash)
+    }
+
+    // 签发短周期 Ed25519 Access Token + 高熵随机 Refresh Token（数据库仅存 BLAKE3 摘要）
+    pub fn issue_token_pair(self, user: UserView, session_id: Uuid) Result[(String, String, Bytes, i64), jwt.AuthErr] {
+        let now_sec = context.clock.wall_now().epoch_secs()
+        let exp_sec = now_sec + self.access_ttl.to_secs().to_i64()
+
+        let claims = AccessClaims {
+            sub: user.id,
+            usr: user.username,
+            role: user.role,
+            sid: session_id,
+            iat: now_sec,
+            exp: exp_sec,
+        }
+        let access_tok = try jwt.encode_ed25519(claims, self.signing_key)
+
+        // 生成 32 字节密码学安全随机刷新令牌（DST 仿真中由 context.rng 唯一种子确定性驱动）
+        let raw_refresh = context.rng.random_secret_bytes(32)
+        let refresh_str = base64.url_encode_secret(raw_refresh)
+        let refresh_hash = blake3.hash_secret(raw_refresh).as_bytes()
+        let refresh_exp_ms = context.clock.wall_now().epoch_millis() + self.refresh_ttl.to_millis().to_i64()
+
+        return Ok((access_tok, refresh_str, refresh_hash, refresh_exp_ms))
+    }
+
+    @pure pub fn hash_refresh_token(self, token: SecretBytes) Bytes {
+        return blake3.hash_secret(token).as_bytes()
+    }
+
+    pub fn verify_access_token(self, token_view: String) Result[AuthPrincipal, jwt.AuthErr] {
+        let now_sec = context.clock.wall_now().epoch_secs()
+        let claims = try jwt.decode_ed25519[AccessClaims](token_view, self.verify_key, now_sec)
+        return Ok(AuthPrincipal {
+            user_id: claims.sub,
+            username: claims.usr,
+            role: claims.role,
+            session_id: claims.sid,
+        })
+    }
+}
+
+// 标准只读 Service[HttpRequest] 鉴权中间件：无全局字典、无字符串键类型强转
+pub struct RequireAuthMiddleware[Next: Service[HttpRequest, Resp = HttpResponse, Err = HttpErr]] {
+    auth: ref AuthService,
+    min_role: Role,
+    next: Next,
+}
+
+impl[Next: Service[HttpRequest, Resp = HttpResponse, Err = HttpErr]] Service[HttpRequest] for RequireAuthMiddleware[Next] {
+    type Resp = HttpResponse
+    type Err = HttpErr
+
+    @may_suspend pub fn call(self, req: HttpRequest) Result[HttpResponse, HttpErr] {
+        let bearer = req.headers().bearer_token() orelse {
+            return HttpResponse.json_err(Status.Unauthorized, "missing Authorization Bearer header")
+        }
+
+        let principal = self.auth.verify_access_token(bearer.to_string()) catch |_| {
+            return HttpResponse.json_err(Status.Unauthorized, "invalid or expired access token")
+        }
+
+        if !principal.role.permits(self.min_role) {
+            return HttpResponse.json_err(
+                Status.Forbidden,
+                f"insufficient role: required {self.min_role.as_str()}, got {principal.role.as_str()}",
+            )
+        }
+
+        // 将已验证身份注入只读词法作用域 TaskScope，下游零手动传参即可读取
+        with (principal) {
+            return self.next.call(req)
+        }
+    }
+}

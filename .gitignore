@@ -1,0 +1,15 @@
+# Kovar build & metadata artifacts
+.kovar-cache/
+target/
+*.bmeta
+*.bdoc
+*.kview
+
+# Local SQLite databases
+*.db
+*.db-shm
+*.db-wal
+
+# Environment & secrets
+.env
+.env.local

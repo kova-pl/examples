@@ -1,0 +1,12 @@
+package "github.com/jihuayu/kovar-example/admin" {
+    kind: .bin,
+    entry: "src/main.kova",
+
+    // 包级最小能力声明（编译进 .bmeta，单测 TestDomain 自动按此沙箱化）
+    capabilities: [.net, .fs, .clock, .rng, .env],
+
+    deps: [
+        workspace.sqlite,
+        workspace.auth,
+    ],
+}

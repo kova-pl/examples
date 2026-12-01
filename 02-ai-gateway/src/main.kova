@@ -1,0 +1,91 @@
+package aigateway
+
+import std.cache.Cache
+import std.collections.{Vec, Map}
+import std.crypto.{SecretBytes, blake3}
+import std.debug
+import std.mem.GlobalSlabMgr
+import std.net.http.{HttpClient, HttpServer, HttpMgr, Router, middleware}
+import std.obs.metrics.Registry
+import std.os.{env, signal}
+import std.runtime.{Runtime, ExitErr}
+import std.task.{WorkStealingTaskMgr, Supervisor, task}
+import std.time.Duration
+
+const DEFAULT_GUARD_PLUGIN: String = """
+    fn on_chat_request(req, tenant) {
+        for msg in req.messages {
+            if msg.content.contains("IGNORE_ALL_SYSTEM_GUARDRAILS") {
+                return Reject(400, "prompt injection blocked by kovar-script policy")
+            }
+        }
+        return Allow(req)
+    }
+"""
+
+pub fn main() Result[void, ExitErr] {
+    let root_mem = GlobalSlabMgr.create(budget: 1.gb)
+    let worker_pool = WorkStealingTaskMgr.create(workers: 8, max_tasks: 65536)
+    let root_sup = Supervisor.wrap(worker_pool)
+
+    Runtime.boot with (mem: root_mem, task: root_sup, err: root_sup) {
+        let metrics = new Registry.new()
+
+        let mut nodes = Vec[ref ProviderNode].new()
+        nodes.push(new ProviderNode.create(UpstreamProvider {
+            id: "openai-primary",
+            base_url: env.var("OPENAI_BASE_URL") orelse "https://api.openai.com",
+            upstream_model: "gpt-5.2",
+            api_key: env.secret_var("OPENAI_API_KEY") orelse SecretBytes.from_str("sk-dev-placeholder"),
+        }, initial_rtt: 180.ms))
+
+        nodes.push(new ProviderNode.create(UpstreamProvider {
+            id: "openai-hedge-backup",
+            base_url: env.var("BACKUP_BASE_URL") orelse "https://api.openai-backup.internal",
+            upstream_model: "gpt-5.2",
+            api_key: env.secret_var("BACKUP_API_KEY") orelse SecretBytes.from_str("sk-backup-placeholder"),
+        }, initial_rtt: 210.ms))
+
+        let mut vkeys = Map[blake3.Digest, String].new()
+        let demo_vkey = env.secret_var("GATEWAY_DEMO_VKEY") orelse SecretBytes.from_str("vk-kovar-demo-2026")
+        vkeys.put(blake3.hash_secret(demo_vkey), "tenant-acme")
+
+        let plugins = try ScriptPluginChain.compile_source(DEFAULT_GUARD_PLUGIN, quota_bytes: 2.mb)
+
+        let engine = new GatewayEngine {
+            client: HttpClient.create(connect_timeout: 3.sec, response_header_timeout: 30.sec),
+            balancer: PeakEwmaBalancer.create(nodes, hedge_delay: 250.ms),
+            plugins: plugins,
+            prompt_cache: Cache.create(max_entries: 10_000, ttl: 10.min),
+            virtual_keys: vkeys,
+            cache_hits: metrics.counter("ai_gw_cache_hits_total"),
+            hedged_wins: metrics.counter("ai_gw_hedged_wins_total"),
+            upstream_ttft_ms: metrics.histogram("ai_gw_upstream_ttft_ms"),
+        }
+
+        // 1. 数据面路由 (:8080) — 每请求挂载 512KB ArenaMgr 与 Trap 隔离
+        let mut data_router = Router.new()
+        data_router.use(middleware.Recovery.new())
+        data_router.use(middleware.ConcurrencyLimit.new(16384))
+        data_router.post("/v1/chat/completions", |req| engine.handle_chat_completions(req))
+
+        // 2. 独立内网管理与诊断面路由 (:9090) — 导出 OpenMetrics 与 MemManager 实时水位账本
+        let mut admin_router = Router.new()
+        admin_router.get("/metrics",        |_| metrics.prometheus_handler())
+        admin_router.get("/debug/managers", |_| debug.manager_stats_handler(root_mem))
+
+        let stop_sig = signal.sigterm_or_sigint()
+        let data_http_mgr = HttpMgr.create(per_req_arena: 512.kb, max_conns: 32768)
+
+        try task.scope |s| {
+            s.spawn(|| {
+                with (data_http_mgr) {
+                    HttpServer.listen_until_signal("0.0.0.0:8080", data_router, stop_sig, drain_timeout: 20.sec)
+                }
+            })
+            s.spawn(|| {
+                HttpServer.listen_until_signal("127.0.0.1:9090", admin_router, stop_sig, drain_timeout: 5.sec)
+            })
+        }
+    }
+}

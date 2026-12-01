@@ -1,0 +1,96 @@
+package aigateway
+
+import std.collections.Vec
+import std.sync.{Mutex, Atomic}
+import std.time.Duration
+
+@value struct EwmaState {
+    ewma_latency_us: f64,
+    decay_alpha: f64,
+}
+
+pub struct ProviderNode {
+    pub cfg: UpstreamProvider,
+    inflight: Atomic[u32],
+    stats: Mutex[EwmaState],
+}
+
+impl ProviderNode {
+    pub fn create(cfg: UpstreamProvider, initial_rtt: Duration) ProviderNode {
+        return ProviderNode {
+            cfg: cfg,
+            inflight: Atomic[u32].new(0),
+            stats: Mutex[EwmaState].new(EwmaState {
+                ewma_latency_us: initial_rtt.to_micros().to_f64(),
+                decay_alpha: 0.25,
+            }),
+        }
+    }
+
+    // 计算 Peak-EWMA 负载分：score = ewma_latency_us * (inflight + 1)
+    // 注意：锁守卫严格收敛在 @no_alloc 纯计算块内，绝不跨越任何 @may_suspend 调用（零 E0611 风险）
+    @no_alloc pub fn peak_ewma_score(self) f64 {
+        let active = self.inflight.load(.Acquire).to_f64()
+        let ewma_us = {
+            let guard = self.stats.lock()
+            guard.ewma_latency_us
+        }
+        return ewma_us * (active + 1.0)
+    }
+
+    @no_alloc pub fn on_acquire(self) {
+        self.inflight.fetch_add(1, .AcqRel)
+    }
+
+    @no_alloc pub fn on_complete(self, sample: Duration, failed: bool) {
+        self.inflight.fetch_sub(1, .AcqRel)
+        let penalty_factor = if failed { 4.0 } else { 1.0 }
+        let sample_us = sample.to_micros().to_f64() * penalty_factor
+
+        let mut guard = self.stats.lock()
+        let a = guard.decay_alpha
+        guard.ewma_latency_us = a * sample_us + (1.0 - a) * guard.ewma_latency_us
+    }
+}
+
+pub struct PeakEwmaBalancer {
+    nodes: Vec[ref ProviderNode],
+    pub hedge_delay: Duration,
+}
+
+impl PeakEwmaBalancer {
+    pub fn create(nodes: Vec[ref ProviderNode], hedge_delay: Duration) PeakEwmaBalancer {
+        return PeakEwmaBalancer { nodes: nodes, hedge_delay: hedge_delay }
+    }
+
+    // 选出当前 Peak-EWMA 最优主节点与次优对冲（Hedge）备选节点
+    pub fn pick_primary_and_hedge(self) Option[(ref ProviderNode, Option[ref ProviderNode])] {
+        if self.nodes.is_empty() {
+            return None
+        }
+        let mut best_idx: usize = 0
+        let mut best_score: f64 = f64.MAX
+        let mut second_idx: Option[usize] = None
+        let mut second_score: f64 = f64.MAX
+
+        for (idx, node) in self.nodes.iter().enumerate() {
+            let s = node.peak_ewma_score()
+            if s < best_score {
+                second_score = best_score
+                second_idx = if idx > 0 { Some(best_idx) } else { None }
+                best_score = s
+                best_idx = idx
+            } else if s < second_score {
+                second_score = s
+                second_idx = Some(idx)
+            }
+        }
+
+        let primary = self.nodes[best_idx]
+        let backup = match second_idx {
+            Some(i) => Some(self.nodes[i]),
+            None => None,
+        }
+        return Some((primary, backup))
+    }
+}

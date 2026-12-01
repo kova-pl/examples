@@ -1,0 +1,142 @@
+package admin
+
+import std.crypto.SecretBytes
+import std.encoding.json.{json, Patch}
+import std.sql.FromRow
+import std.uuid.Uuid
+import std.validate.validate
+
+@value @derive(Eq, Debug, Json)
+pub enum Role {
+    @json(rename: "admin")
+    Admin,
+    @json(rename: "editor")
+    Editor,
+    @json(rename: "viewer")
+    Viewer,
+}
+
+impl Role {
+    @pure @no_alloc pub fn as_str(self) String {
+        return match self {
+            .Admin => "admin",
+            .Editor => "editor",
+            .Viewer => "viewer",
+        }
+    }
+
+    @pure @no_alloc pub fn from_db(raw: String) Result[Role, DomainErr] {
+        return match raw {
+            "admin" => Ok(Role.Admin),
+            "editor" => Ok(Role.Editor),
+            "viewer" => Ok(Role.Viewer),
+            _ => Err(DomainErr.CorruptedRole(raw)),
+        }
+    }
+
+    @pure @no_alloc pub fn permits(self, required: Role) bool {
+        let rank = match self {
+            .Admin => 3,
+            .Editor => 2,
+            .Viewer => 1,
+        }
+        let req_rank = match required {
+            .Admin => 3,
+            .Editor => 2,
+            .Viewer => 1,
+        }
+        return rank >= req_rank
+    }
+}
+
+// 注册入参：password 使用 SecretBytes，Display/Debug/日志自动脱敏为 "[REDACTED]"
+@value @derive(Json, Validate)
+pub struct RegisterReq {
+    @validate(email: true, max_len: 128)
+    pub email: String,
+
+    @validate(min_len: 3, max_len: 32, pattern: "^[a-zA-Z0-9_]+$")
+    pub username: String,
+
+    @validate(min_bytes: 8, max_bytes: 128)
+    pub password: SecretBytes,
+}
+
+@value @derive(Json, Validate)
+pub struct LoginReq {
+    @validate(min_len: 3, max_len: 128)
+    pub account: String,
+    pub password: SecretBytes,
+}
+
+@value @derive(Json)
+pub struct RefreshReq {
+    @json(rename: "refresh_token")
+    pub refresh_token: SecretBytes,
+}
+
+// REST PATCH 局部更新：利用标准库 Patch[T] 彻底区分“未传该字段”与“显式置空”
+@value @derive(Json)
+pub struct UpdateUserPatchReq {
+    pub role: Patch[Role] = .Absent,
+    pub disabled: Patch[bool] = .Absent,
+}
+
+@value @derive(Json)
+pub struct AuthTokensResp {
+    pub access_token: String,
+    pub refresh_token: String,
+    pub expires_in_sec: u64,
+    pub user: UserView,
+}
+
+@value @derive(Json)
+pub struct UserView {
+    pub id: Uuid,
+    pub email: String,
+    pub username: String,
+    pub role: Role,
+    pub disabled: bool,
+    pub created_at_ms: i64,
+}
+
+@value @derive(FromRow)
+pub struct UserRow {
+    pub id: String,
+    pub email: String,
+    pub username: String,
+    pub password_hash: String,
+    pub role: String,
+    pub disabled: i64,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+impl UserRow {
+    @pure pub fn to_view(self) Result[UserView, DomainErr] {
+        let uid = Uuid.parse(self.id) catch |_| {
+            return Err(DomainErr.InvalidUuid(self.id))
+        }
+        let parsed_role = try Role.from_db(self.role)
+        return Ok(UserView {
+            id: uid,
+            email: self.email,
+            username: self.username,
+            role: parsed_role,
+            disabled: self.disabled != 0,
+            created_at_ms: self.created_at_ms,
+        })
+    }
+}
+
+@value @derive(Debug)
+pub enum DomainErr {
+    AccountAlreadyExists,
+    InvalidCredentials,
+    AccountDisabled,
+    SessionExpiredOrRevoked,
+    Forbidden(required: Role),
+    UserNotFound,
+    InvalidUuid(String),
+    CorruptedRole(String),
+}

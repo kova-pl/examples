@@ -1,0 +1,75 @@
+package aigateway
+
+import std.collections.Vec
+import std.crypto.SecretBytes
+import std.encoding.json.json
+import std.mem.CopyFrom
+
+@value @derive(Eq, Hash, Debug, Json, CopyFrom)
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+@value @derive(Json)
+pub struct ChatCompletionReq {
+    pub model: String,
+    pub messages: Vec[ChatMessage],
+    pub stream: bool = false,
+    pub temperature: f64 = 0.7,
+    @json(omit_none: true)
+    pub max_tokens: Option[u32] = None,
+}
+
+@value @derive(Json, CopyFrom)
+pub struct UsageStats {
+    pub prompt_tokens: u32,
+    pub completion_tokens: u32,
+    pub total_tokens: u32,
+}
+
+@value @derive(Json, CopyFrom)
+pub struct ChatChoice {
+    pub index: u32,
+    pub message: ChatMessage,
+    pub finish_reason: String,
+}
+
+// 实现 CopyFrom：允许从单请求 ArenaMgr 安全深拷贝晋升至全局 W-TinyLFU 缓存池
+@value @derive(Json, CopyFrom)
+pub struct ChatCompletionResp {
+    pub id: String,
+    pub model: String,
+    pub provider_id: String,
+    pub choices: Vec[ChatChoice],
+    pub usage: UsageStats,
+}
+
+@value pub struct UpstreamProvider {
+    pub id: String,
+    pub base_url: String,
+    pub upstream_model: String,
+    pub api_key: SecretBytes,
+    pub weight: u32 = 100,
+}
+
+// 栈受限零拷贝视图：在 64KB 连接池缓冲页上扫描上游 `data: {...}` SSE 帧，零堆分配
+@view pub struct SseLineView {
+    pub event_type: []u8,
+    pub data_payload: []u8,
+    pub is_done: bool,
+}
+
+@pure @no_alloc pub fn parse_sse_data_line(raw_line: []u8) Option[SseLineView] {
+    let trimmed = raw_line.trim_ascii()
+    if !trimmed.starts_with("data:".as_bytes()) {
+        return None
+    }
+    let payload = trimmed[5..].trim_ascii_start()
+    let done = payload == "[DONE]".as_bytes()
+    return Some(SseLineView {
+        event_type: "message".as_bytes(),
+        data_payload: payload,
+        is_done: done,
+    })
+}
