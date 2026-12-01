@@ -1,0 +1,227 @@
+//! SQLite WAL repository using compile-time `sql"..."` templates, explicit `db.in_tx` scopes,
+//! and crash-safe `AtomicFile` audit exports under narrowed `context.fs` directory capabilities.
+
+package admin_svc
+
+import std.bytes.Bytes
+import std.collections.Vec
+import std.fs.{AtomicFile, Dir, IoErr}
+import std.sql.{DbErr, DbTx, Pool}
+import std.uuid.Uuid
+
+pub struct AdminRepo {
+    pub db: Pool,
+}
+
+impl AdminRepo {
+    /// Applies SQLite WAL tuning and executes idempotent schema migrations inside a single transaction.
+    pub fn bootstrap_sqlite(self) -> Result[void, DbErr] {
+        try self.db.exec(sql"PRAGMA journal_mode = WAL")
+        try self.db.exec(sql"PRAGMA synchronous = NORMAL")
+        try self.db.exec(sql"PRAGMA foreign_keys = ON")
+        try self.db.exec(sql"PRAGMA busy_timeout = 5000")
+
+        return self.db.in_tx(|mut tx: DbTx| -> Result[void, DbErr] {
+            try tx.exec(sql"""
+                CREATE TABLE IF NOT EXISTS users (
+                    id            TEXT PRIMARY KEY,
+                    email         TEXT NOT NULL UNIQUE,
+                    username      TEXT NOT NULL UNIQUE,
+                    password_hash TEXT NOT NULL,
+                    role          TEXT NOT NULL DEFAULT 'viewer',
+                    disabled      INTEGER NOT NULL DEFAULT 0,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                )
+            """)
+
+            try tx.exec(sql"""
+                CREATE TABLE IF NOT EXISTS refresh_sessions (
+                    session_id     TEXT PRIMARY KEY,
+                    user_id        TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    token_blake3   BLOB NOT NULL UNIQUE,
+                    user_agent     TEXT NOT NULL,
+                    expires_at_ms  INTEGER NOT NULL,
+                    revoked_at_ms  INTEGER
+                )
+            """)
+
+            try tx.exec(sql"""
+                CREATE TABLE IF NOT EXISTS audit_logs (
+                    id            TEXT PRIMARY KEY,
+                    actor_id      TEXT NOT NULL,
+                    action        TEXT NOT NULL,
+                    target_id     TEXT NOT NULL,
+                    detail_json   TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL
+                )
+            """)
+
+            try tx.exec(sql"CREATE INDEX IF NOT EXISTS idx_sessions_user ON refresh_sessions(user_id)")
+            try tx.exec(sql"CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at_ms DESC)")
+            return Ok(void)
+        })
+    }
+
+    pub fn count_users_tx(self, mut tx: DbTx) -> Result[i64, DbErr] {
+        return tx.query_scalar[i64](sql"SELECT COUNT(1) FROM users")
+    }
+
+    pub fn insert_user_tx(
+        self,
+        mut tx: DbTx,
+        id: Uuid,
+        email: String,
+        username: String,
+        password_hash: String,
+        role: Role,
+        now_ms: i64,
+    ) -> Result[void, DbErr | DomainErr] {
+        let id_str = id.to_str()
+        let role_str = role.as_str()
+
+        tx.exec(sql"""
+            INSERT INTO users (id, email, username, password_hash, role, disabled, created_at_ms, updated_at_ms)
+            VALUES ({id_str}, {email}, {username}, {password_hash}, {role_str}, 0, {now_ms}, {now_ms})
+        """) catch |err| {
+            if err.is_unique_violation() {
+                return Err(DomainErr.AccountAlreadyExists)
+            }
+            return Err(err)
+        }
+        return Ok(void)
+    }
+
+    pub fn find_by_account(self, account: String) -> Result[Option[UserRow], DbErr] {
+        return self.db.query_opt[UserRow](sql"""
+            SELECT id, email, username, password_hash, role, disabled, created_at_ms, updated_at_ms
+            FROM users
+            WHERE email = {account} OR username = {account}
+            LIMIT 1
+        """)
+    }
+
+    pub fn find_by_id(self, id: Uuid) -> Result[Option[UserRow], DbErr] {
+        let id_str = id.to_str()
+        return self.db.query_opt[UserRow](sql"""
+            SELECT id, email, username, password_hash, role, disabled, created_at_ms, updated_at_ms
+            FROM users
+            WHERE id = {id_str}
+        """)
+    }
+
+    pub fn list_users(self, limit: u32, offset: u32) -> Result[Vec[UserRow], DbErr] {
+        let lim = i64.from(limit.min(100))
+        let off = i64.from(offset)
+        return self.db.query_all[UserRow](sql"""
+            SELECT id, email, username, password_hash, role, disabled, created_at_ms, updated_at_ms
+            FROM users
+            ORDER BY created_at_ms DESC
+            LIMIT {lim} OFFSET {off}
+        """)
+    }
+
+    pub fn create_session_tx(
+        self,
+        mut tx: DbTx,
+        session_id: Uuid,
+        user_id: Uuid,
+        token_blake3: Bytes,
+        user_agent: String,
+        expires_at_ms: i64,
+    ) -> Result[void, DbErr] {
+        let sid = session_id.to_str()
+        let uid = user_id.to_str()
+        try tx.exec(sql"""
+            INSERT INTO refresh_sessions (session_id, user_id, token_blake3, user_agent, expires_at_ms, revoked_at_ms)
+            VALUES ({sid}, {uid}, {token_blake3}, {user_agent}, {expires_at_ms}, NULL)
+        """)
+        return Ok(void)
+    }
+
+    /// Atomically revokes the presented refresh token and returns its owner if still valid.
+    pub fn consume_refresh_token_tx(
+        self,
+        mut tx: DbTx,
+        token_blake3: Bytes,
+        now_ms: i64,
+    ) -> Result[Uuid, DbErr | DomainErr] {
+        let owner_opt = try tx.query_opt[String](sql"""
+            UPDATE refresh_sessions
+            SET revoked_at_ms = {now_ms}
+            WHERE token_blake3 = {token_blake3}
+              AND revoked_at_ms IS NULL
+              AND expires_at_ms > {now_ms}
+            RETURNING user_id
+        """)
+
+        let owner_id_str = owner_opt orelse {
+            return Err(DomainErr.SessionExpiredOrRevoked)
+        }
+        let uid = Uuid.parse(owner_id_str) catch |_| {
+            return Err(DomainErr.InvalidUuid(owner_id_str))
+        }
+        return Ok(uid)
+    }
+
+    pub fn revoke_session(self, session_id: Uuid, now_ms: i64) -> Result[void, DbErr] {
+        let sid = session_id.to_str()
+        try self.db.exec(sql"""
+            UPDATE refresh_sessions
+            SET revoked_at_ms = {now_ms}
+            WHERE session_id = {sid} AND revoked_at_ms IS NULL
+        """)
+        return Ok(void)
+    }
+
+    pub fn update_user_tx(
+        self,
+        mut tx: DbTx,
+        target_id: Uuid,
+        new_role: Role,
+        new_disabled: bool,
+        now_ms: i64,
+    ) -> Result[void, DbErr] {
+        let uid = target_id.to_str()
+        let role_str = new_role.as_str()
+        let dis_int: i64 = if new_disabled { 1 } else { 0 }
+        try tx.exec(sql"""
+            UPDATE users
+            SET role = {role_str}, disabled = {dis_int}, updated_at_ms = {now_ms}
+            WHERE id = {uid}
+        """)
+        return Ok(void)
+    }
+
+    pub fn append_audit_tx(
+        self,
+        mut tx: DbTx,
+        actor_id: Uuid,
+        action: String,
+        target_id: Uuid,
+        detail_json: String,
+        now_ms: i64,
+    ) -> Result[void, DbErr] {
+        let log_id = Uuid.new_v7().to_str()
+        let actor = actor_id.to_str()
+        let target = target_id.to_str()
+        try tx.exec(sql"""
+            INSERT INTO audit_logs (id, actor_id, action, target_id, detail_json, created_at_ms)
+            VALUES ({log_id}, {actor}, {action}, {target}, {detail_json}, {now_ms})
+        """)
+        return Ok(void)
+    }
+
+    /// Exports an audit checkpoint into `backup_dir` using monotonic `with (fs: backup_dir)`
+    /// narrowing and `AtomicFile` (`sync_data` -> `close` -> `rename` -> parent `sync_dir`).
+    pub fn export_audit_checkpoint(self, backup_dir: Dir, filename: String, payload: Bytes) -> Result[void, IoErr] {
+        with (fs: backup_dir) {
+            using let mut af = try AtomicFile.create(filename)
+            errdefer { af.abort_if_uncommitted() catch |_| {} }
+
+            try af.write_all(payload.as_slice())
+            try af.commit()
+            return Ok(void)
+        }
+    }
+}

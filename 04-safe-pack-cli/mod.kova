@@ -1,0 +1,33 @@
+//! Hermetic release bundler CLI demonstrating hybrid `mod.kova` (`Mod` + programmable `build()`).
+//!
+//! Grants only `.fs` and `.env`; network sockets and child processes are statically unavailable.
+
+pub const mod_info = Mod {
+    name: "safe_pack_cli",
+    fingerprint: 0xd920_441eb8035a12,
+    version: "0.1.0",
+    kova: "0.4.0",
+    capabilities: [.fs, .env],
+    deps: .{
+        toml: .workspace,
+    },
+}
+
+pub fn build(mut b: Build) -> void {
+    let target = b.standard_target()
+    let optimize = b.standard_optimize()
+
+    // Typed build option checked on both branches during semantic analysis (`-Ddefault_max_mb=[u32]`).
+    let default_max_mb = b.option[u32]("default_max_mb", "Default decompression output ceiling in MiB") orelse 64
+    let mut cfg = b.add_options()
+    cfg.add("default_max_mb", default_max_mb)
+
+    let exe = b.add_exe(
+        name: "safe-pack",
+        root: b.path("src/main.kova"),
+        target: target,
+        optimize: optimize,
+    )
+    exe.add_options("build_cfg", cfg)
+    b.install_artifact(exe)
+}

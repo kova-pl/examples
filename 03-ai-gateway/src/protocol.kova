@@ -1,17 +1,19 @@
+//! OpenAI-compatible wire models, zero-DOM `JsonProject` routing hints, and `@view` SSE parser.
+
 package aigateway
 
 import std.collections.Vec
 import std.crypto.SecretBytes
-import std.encoding.json.json
-import std.mem.CopyFrom
+import std.json.{JsonDecodeErr, JsonProject, json_field, project_slice}
 
-@value @derive(Eq, Hash, Debug, Json, CopyFrom)
+@derive(Eq, Hash, Debug, Json)
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
 }
 
-@value @derive(Json)
+@derive(Json)
+@json(strict_unknown_fields: false)
 pub struct ChatCompletionReq {
     pub model: String,
     pub messages: Vec[ChatMessage],
@@ -21,22 +23,22 @@ pub struct ChatCompletionReq {
     pub max_tokens: Option[u32] = None,
 }
 
-@value @derive(Json, CopyFrom)
+@derive(Json)
 pub struct UsageStats {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
     pub total_tokens: u32,
 }
 
-@value @derive(Json, CopyFrom)
+@derive(Json)
 pub struct ChatChoice {
     pub index: u32,
     pub message: ChatMessage,
     pub finish_reason: String,
 }
 
-// 实现 CopyFrom：允许从单请求 ArenaMgr 安全深拷贝晋升至全局 W-TinyLFU 缓存池
-@value @derive(Json, CopyFrom)
+/// Pure-value DTO stored in `std.cache.Cache` (0%-RC 24B German `String` + island-managed `Vec`).
+@derive(Json)
 pub struct ChatCompletionResp {
     pub id: String,
     pub model: String,
@@ -45,7 +47,7 @@ pub struct ChatCompletionResp {
     pub usage: UsageStats,
 }
 
-@value pub struct UpstreamProvider {
+pub struct UpstreamProvider {
     pub id: String,
     pub base_url: String,
     pub upstream_model: String,
@@ -53,14 +55,33 @@ pub struct ChatCompletionResp {
     pub weight: u32 = 100,
 }
 
-// 栈受限零拷贝视图：在 64KB 连接池缓冲页上扫描上游 `data: {...}` SSE 帧，零堆分配
-@view pub struct SseLineView {
+/// Extracts `model` and `stream` flags from 256 KiB chat bodies in a single `@no_alloc` pass.
+@view @derive(JsonProject)
+pub struct ChatRouteHintView {
+    @json_field(path: "model")
+    pub model: []u8,
+
+    @json_field(path: "stream")
+    pub stream: Option[bool] = None,
+}
+
+@pure @no_alloc @no_suspend
+@borrow(body)
+pub fn inspect_chat_route_hint(body: []u8) -> Result[ChatRouteHintView, JsonDecodeErr] {
+    return project_slice[ChatRouteHintView](body)
+}
+
+/// Stack-bound zero-copy view over a single upstream `data: ...` Server-Sent Events line.
+@view
+pub struct SseLineView {
     pub event_type: []u8,
     pub data_payload: []u8,
     pub is_done: bool,
 }
 
-@pure @no_alloc pub fn parse_sse_data_line(raw_line: []u8) Option[SseLineView] {
+@pure @no_alloc @no_suspend
+@borrow(raw_line)
+pub fn parse_sse_data_line(raw_line: []u8) -> Option[SseLineView] {
     let trimmed = raw_line.trim_ascii()
     if !trimmed.starts_with("data:".as_bytes()) {
         return None

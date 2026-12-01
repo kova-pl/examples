@@ -1,0 +1,12 @@
+//! Pure data-plane LLM gateway: grants `.net` and `.env` while physically blocking `.fs` and `.proc`.
+
+pub const mod_info = Mod {
+    name: "ai_gateway",
+    fingerprint: 0x3f72_d9184b20c6a1,
+    version: "0.1.0",
+    kova: "0.4.0",
+    capabilities: [.net, .env],
+    deps: .{
+        script: .workspace,
+    },
+}

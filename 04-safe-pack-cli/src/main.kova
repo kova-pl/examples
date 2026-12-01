@@ -1,0 +1,69 @@
+//! Declarative `std.cli.CliApp` entry point for packing, verifying, and extracting archives.
+
+package safepack
+
+import build_cfg
+import std.cli.{Arg, CliApp, Command}
+import std.fmt.{fmt_i64}
+import std.os
+import std.runtime.{ExitErr, Runtime}
+
+fn build_cli() -> CliApp {
+    return CliApp.new("safe-pack", version: "0.1.0")
+        .about("Hermetic release bundler and confined archive extractor in pure Kovar")
+        .subcommand(
+            Command.new("verify")
+                .about("Verify integrity and decompression bounds of a .tar.zst bundle")
+                .arg(Arg.positional("bundle").required(true))
+                .arg(Arg.option("manifest").short('m').default_value("release.toml")),
+        )
+        .subcommand(
+            Command.new("unpack")
+                .about("Extract an untrusted .zip archive into a confined target directory")
+                .arg(Arg.positional("archive").required(true))
+                .arg(Arg.option("out-dir").short('o').required(true)),
+        )
+}
+
+pub fn main() -> Result[void, ExitErr] {
+    return Runtime.boot {
+        let app = build_cli()
+        let matches = try app.parse_env()
+
+        if let Some(sub) = matches.subcommand_matches("verify") {
+            let manifest_path = sub.get_str("manifest") orelse "release.toml"
+            let bundle_path = sub.get_str("bundle") orelse return Err(ExitErr.Usage)
+
+            let raw_toml = try context.fs.read_to_string_bounded(manifest_path, max_bytes: 256.kb)
+            let manifest = decode_release_manifest(raw_toml) catch |_| return Err(ExitErr.Config)
+            let archive = try context.fs.read_bounded(bundle_path, max_bytes: 128.mb)
+
+            let verified_entries = verify_tar_zst_archive(archive.as_slice(), manifest.limits) catch |_| {
+                return Err(ExitErr.VerificationFailed)
+            }
+            println("verified bundle=" ++ bundle_path ++ " entries=" ++ fmt_i64(i64.from(verified_entries)))
+            return Ok(void)
+        }
+
+        if let Some(sub) = matches.subcommand_matches("unpack") {
+            let archive_path = sub.get_str("archive") orelse return Err(ExitErr.Usage)
+            let out_path = sub.get_str("out-dir") orelse return Err(ExitErr.Usage)
+
+            let limits = PackLimitsCfg {
+                max_output_mb: build_cfg.default_max_mb,
+                max_expansion_ratio: 100,
+                max_entries: 4096,
+            }
+            let raw_zip = try context.fs.read_bounded(archive_path, max_bytes: 128.mb)
+            let target_dir = try context.fs.open_dir_create(out_path)
+            let count = extract_confined_zip(target_dir, raw_zip.as_slice(), limits) catch |_| {
+                return Err(ExitErr.VerificationFailed)
+            }
+            println("extracted files=" ++ fmt_i64(i64.from(count)) ++ " into " ++ out_path)
+            return Ok(void)
+        }
+
+        app.print_help()
+        return Ok(void)
+    }
+}

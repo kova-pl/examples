@@ -1,0 +1,152 @@
+//! Zero-allocation binary, JSON, and text boundary extractors (RFC-0018 "One Core, Two Libraries").
+//!
+//! 1. Layer 1 (Language Core): `@repr(.bitpack_be)` named bit-level wire headers matched
+//!    directly inside `[]u8` slice patterns via LLVM constant-mask coalescing.
+//! 2. Layer 2A (`std.json`): `@view @derive(JsonProject)` single-pass zero-DOM JSON projection.
+//! 3. Layer 2B (`std.text`): `comptime compile_lexer` byte-equivalence-compressed static DFA.
+
+package wire_demo
+
+import std.collections.Vec
+import std.json.{JsonDecodeErr, JsonProject, json_field, project_slice}
+import std.text.{ByteScanner, CompiledLexer, LexErr, LexRule, MatchPolicy, compile_lexer}
+
+@repr(.u8)
+pub enum FrameKind {
+    Data         = 0x00,
+    Headers      = 0x01,
+    Priority     = 0x02,
+    RstStream    = 0x03,
+    Settings     = 0x04,
+    PushPromise  = 0x05,
+    Ping         = 0x06,
+    GoAway       = 0x07,
+    WindowUpdate = 0x08,
+    Continuation = 0x09,
+}
+
+/// RFC 9113 HTTP/2 9-byte frame header (24 + 8 + 8 + 1 + 31 = 72 bits = 9 bytes).
+@repr(.bitpack_be)
+pub struct Http2FrameHdr {
+    @bits(24) pub length: u32,
+    pub kind: FrameKind,
+    pub flags: u8,
+    @bits(1) pub reserved: u8,
+    @bits(31) pub stream_id: u32,
+}
+
+@view
+pub struct ParsedFrameView {
+    pub kind: FrameKind,
+    pub stream_id: u32,
+    pub flags: u8,
+    pub payload: []u8,
+    pub remaining: []u8,
+}
+
+pub enum WireErr {
+    IncompleteFrame,
+    InvalidProtocolHeader,
+    NonZeroControlStream,
+    JsonMeta(JsonDecodeErr),
+    LexerFault(i64),
+}
+
+/// Decodes a single HTTP/2 frame from `raw` with zero heap allocations.
+/// Unknown `FrameKind` discriminants on the wire automatically fail the typed enum guard.
+@pure @no_alloc @no_suspend
+@borrow(raw)
+pub fn decode_h2_frame(raw: []u8) -> Result[ParsedFrameView, WireErr] {
+    return match raw {
+        // 9-byte PING control frame must carry stream_id == 0 and an 8-byte opaque payload.
+        [Http2FrameHdr { kind: .Ping, length: 8, flags, reserved: 0, stream_id: 0 }, opaque: 8, ..rest] => {
+            Ok(ParsedFrameView {
+                kind: .Ping,
+                stream_id: 0,
+                flags: flags,
+                payload: opaque,
+                remaining: rest,
+            })
+        }
+        // Stream-bound DATA or HEADERS frame: bind full header and split payload slice.
+        [hdr @ Http2FrameHdr { kind: .Headers | .Data, reserved: 0, length, stream_id, .. }, ..tail] => {
+            if stream_id == 0 {
+                return Err(WireErr.NonZeroControlStream)
+            }
+            let body_len = usize.from(length)
+            if tail.len() < body_len {
+                return Err(WireErr.IncompleteFrame)
+            }
+            Ok(ParsedFrameView {
+                kind: hdr.kind,
+                stream_id: stream_id,
+                flags: hdr.flags,
+                payload: tail[0..body_len],
+                remaining: tail[body_len..],
+            })
+        }
+        _ => Err(WireErr.InvalidProtocolHeader),
+    }
+}
+
+/// Zero-DOM streaming projection view: skips arbitrarily large unrelated JSON subtrees in place.
+@view @derive(JsonProject)
+pub struct RouteEnvelopeView {
+    @json_field(path: "tenant.id")
+    pub tenant_id: []u8,
+
+    @json_field(path: "request.model")
+    pub model: []u8,
+
+    @json_field(path: "request.priority")
+    pub priority: Option[u32] = None,
+}
+
+@pure @no_alloc @no_suspend
+@borrow(json_bytes)
+pub fn extract_route_envelope(json_bytes: []u8) -> Result[RouteEnvelopeView, WireErr] {
+    return project_slice[RouteEnvelopeView](json_bytes) catch |err| {
+        return Err(WireErr.JsonMeta(err))
+    }
+}
+
+@repr(.u8)
+@derive(Eq, Debug)
+pub enum MetricTok {
+    Ident,
+    Number,
+    Colon,
+    Pipe,
+    TagPrefix,
+}
+
+/// Baked into `.rodata` at compile time (~17 KiB L1D-friendly table); pathological ReDoS
+/// patterns exceeding the state budget fail compilation with `E0814`.
+const STATSD_LEXER: CompiledLexer[MetricTok, 128, 24] = comptime compile_lexer[MetricTok, 128, 24](
+    rules: [
+        LexRule.Skip("[ \t\r\n]+"),
+        LexRule.Token(kind: .TagPrefix, pattern: "\|#"),
+        LexRule.Token(kind: .Colon, pattern: ":"),
+        LexRule.Token(kind: .Pipe, pattern: "\|"),
+        LexRule.Token(kind: .Ident, pattern: "[A-Za-z_][A-Za-z0-9_./-]*"),
+        LexRule.Token(kind: .Number, pattern: "-?[0-9]+(\.[0-9]+)?"),
+    ],
+    policy: MatchPolicy.Longest,
+)
+
+/// Counts tokens in a StatsD wire line (`api.latency:42|ms|#region:sg`) with zero heap allocation.
+@pure @no_alloc @no_suspend
+pub fn count_statsd_tokens(line: []u8) -> Result[usize, WireErr] {
+    let mut scanner = ByteScanner.new(line)
+    let mut count: usize = 0
+    while true {
+        let next_tok = STATSD_LEXER.next(mut scanner) catch |lex_err: LexErr| {
+            return Err(WireErr.LexerFault(lex_err.offset))
+        }
+        match next_tok {
+            Some(_) => count += 1,
+            None => break,
+        }
+    }
+    return Ok(count)
+}

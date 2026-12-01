@@ -1,0 +1,10 @@
+//! Pure compute and protocol-parsing package requiring zero OS ambient capabilities.
+
+pub const mod_info = Mod {
+    name: "modal_islands_and_wire",
+    fingerprint: 0x8a41_f092c31b7e10,
+    version: "0.1.0",
+    kova: "0.4.0",
+    capabilities: [],
+    deps: .{},
+}

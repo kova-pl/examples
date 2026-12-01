@@ -1,0 +1,54 @@
+//! Desktop and WebAssembly entry point mounting `ops_console_ui` with `AgentBridge` enabled.
+
+package ops_ui
+
+import std.collections.Vec
+import std.config.SecretString
+import std.runtime.{ExitErr, Runtime}
+import std.ui.{AppHost, UiKey, WindowConfig}
+
+pub fn sample_fleet() -> Vec[UpstreamRow] {
+    let mut rows = Vec[UpstreamRow].with_capacity(3)
+    rows.push(UpstreamRow {
+        key: UiKey.from_str("prov-openai-sg"),
+        provider_id: "openai-ap-southeast-1",
+        region: "ap-southeast-1",
+        p99_ms: 185,
+        traffic_weight: 70,
+        status: RouteStatus.Healthy,
+    })
+    rows.push(UpstreamRow {
+        key: UiKey.from_str("prov-anthropic-us"),
+        provider_id: "anthropic-us-west-2",
+        region: "us-west-2",
+        p99_ms: 240,
+        traffic_weight: 30,
+        status: RouteStatus.Healthy,
+    })
+    rows.push(UpstreamRow {
+        key: UiKey.from_str("prov-local-vllm"),
+        provider_id: "vllm-onprem-h200",
+        region: "sg-dc2",
+        p99_ms: 620,
+        traffic_weight: 0,
+        status: RouteStatus.Draining,
+    })
+    return rows
+}
+
+pub fn main() -> Result[void, ExitErr] {
+    return Runtime.boot {
+        let token = SecretString.from_str("vk-admin-live-secret")
+        let mut model = ConsoleModel.create(sample_fleet(), token)
+
+        return AppHost.run(
+            WindowConfig {
+                title: "Kovar AI Gateway Operations Console",
+                width: 1280,
+                height: 800,
+                enable_agent_bridge: true,
+            },
+            |_| render_console_view(&model),
+        )
+    }
+}

@@ -1,0 +1,100 @@
+//! Deterministic RBAC, `ManualClock` token expiry, and `SimFs` power-loss recovery tests.
+
+package admin_svc
+
+import std.bytes.Bytes
+import std.net.http.Status
+import std.net.http.test.TestServer
+import std.obs.metrics.Registry
+import std.sql.Pool
+import std.testing.{ManualClock, expect_eq, sim}
+import x.sqlite.sqlite_driver
+
+test "register, single-use refresh rotation, RBAC enforcement, and ManualClock token expiry" {
+    let mut clk = ManualClock.new(start_unix_sec: 1_764_500_000)
+
+    with (clock: clk.view()) {
+        using let mut pool = try Pool.connect(driver: sqlite_driver(), dsn: "file::memory:?cache=shared", max_conns: 4)
+        let repo = AdminRepo { db: pool }
+        try repo.bootstrap_sqlite()
+
+        let metrics = new Registry.new()
+        let seed = context.rng.random_secret_bytes(32)
+        let auth_svc = new try AuthService.create(seed, access_ttl: 15.min, refresh_ttl: 7.days)
+        let app = new AdminApp {
+            repo: repo,
+            auth: auth_svc,
+            logins_total: metrics.counter("test_logins"),
+            req_latency_ms: metrics.histogram("test_latency"),
+        }
+
+        using let mut srv = try TestServer.start(build_router(app, metrics))
+        let client = srv.client()
+
+        // 1. First user automatically receives `Role.Admin`.
+        using let mut reg_admin = try client.post_json("/api/v1/auth/register", (
+            email: "founder@kovar.dev",
+            username: "founder",
+            password: "correct-horse-battery",
+        ))
+        try expect_eq(reg_admin.status(), Status.Created)
+        let admin_tokens = try reg_admin.decode_json[AuthTokensResp](max_bytes: 16.kb)
+        try expect_eq(admin_tokens.user.role, Role.Admin)
+
+        // 2. Second user defaults to `Role.Viewer` and is blocked from `/api/v1/admin/users`.
+        using let mut reg_viewer = try client.post_json("/api/v1/auth/register", (
+            email: "guest@kovar.dev",
+            username: "guest",
+            password: "viewer-safe-password",
+        ))
+        let viewer_tokens = try reg_viewer.decode_json[AuthTokensResp](max_bytes: 16.kb)
+        try expect_eq(viewer_tokens.user.role, Role.Viewer)
+
+        using let mut denied_resp = try client
+            .get("/api/v1/admin/users")
+            .bearer_auth(viewer_tokens.access_token)
+            .send()
+        try expect_eq(denied_resp.status(), Status.Forbidden)
+
+        // 3. Replaying an already-consumed refresh token must fail with 401 Unauthorized.
+        using let mut rot_ok = try client.post_json("/api/v1/auth/refresh", (
+            refresh_token: viewer_tokens.refresh_token,
+        ))
+        try expect_eq(rot_ok.status(), Status.Ok)
+
+        using let mut rot_replay = try client.post_json("/api/v1/auth/refresh", (
+            refresh_token: viewer_tokens.refresh_token,
+        ))
+        try expect_eq(rot_replay.status(), Status.Unauthorized)
+
+        // 4. Advance virtual clock by 16 minutes in microseconds: access token must expire cleanly.
+        clk.advance(16.min)
+        using let mut expired_me = try client
+            .get("/api/v1/me")
+            .bearer_auth(admin_tokens.access_token)
+            .send()
+        try expect_eq(expired_me.status(), Status.Unauthorized)
+    }
+}
+
+test.sim "AtomicFile audit checkpoint survives simulated power-loss dirty-page drop" (u: sim.Universe) {
+    let node = u.spawn_node("admin-storage", || -> Result[Bytes, AnyError] {
+        using let mut pool = try Pool.connect(driver: sqlite_driver(), dsn: "file::memory:", max_conns: 1)
+        let repo = AdminRepo { db: pool }
+        let backup_dir = try context.fs.open_dir_create("checkpoints")
+        let snap = Bytes.from_static("{"last_audit_seq":1024,"integrity":"ok"}")
+        try repo.export_audit_checkpoint(backup_dir, "audit_latest.json", snap)
+        return Ok(snap)
+    })
+
+    let expected = try node.join()
+    u.crash_and_recover("admin-storage")
+
+    let recovered = try u.on_node("admin-storage", || -> Result[Bytes, AnyError] {
+        let dir = try context.fs.open_dir("checkpoints")
+        with (fs: dir) {
+            return context.fs.read_bounded("audit_latest.json", max_bytes: 4.kb)
+        }
+    })
+    try expect_eq(recovered.eq(expected), true)
+}

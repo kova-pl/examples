@@ -1,0 +1,61 @@
+//! Security regression tests for `.env` subshell-syntax rejection, CSV formula neutralization,
+//! and Tar/Zstd round-trip confinement.
+
+package safepack
+
+import std.bytes.Bytes
+import std.compress.{TarArchiveEntry, TarEntryKind}
+import std.dotenv.DotenvErrKind
+import std.testing.{expect_eq}
+
+test "std.dotenv rejects subshell expansion syntax without mutating process environment" {
+    let untrusted_dotenv = "RELEASE_CHANNEL=stable
+BUILD_TAG="$(hostname)"
+"
+    let rejected = match load_hermetic_env(untrusted_dotenv) {
+        Err(ConfigErr.Dotenv(err)) => err.kind == DotenvErrKind.CommandSubstitutionForbidden,
+        _ => false,
+    }
+    try expect_eq(rejected, true)
+}
+
+test "safe_spreadsheet CSV writer neutralizes leading spreadsheet formula prefixes" {
+    let rows: [1]BomRecord = [
+        BomRecord {
+            path: "=SUM(A1:A2)",
+            size_bytes: 64,
+            blake3_hex: "0123456789abcdef",
+        },
+    ]
+    let csv_bytes = try render_safe_bom_csv(rows[0..1])
+    let text = csv_bytes.as_utf8_lossy()
+    // Leading `=` must be safely escaped so spreadsheet viewers treat it as literal text.
+    try expect_eq(text.contains("'=SUM"), true)
+}
+
+test "pure-Kovar Tar + Zstd bundle round-trips cleanly under bounded DecompressLimits" {
+    let out_dir = try context.fs.open_dir_create("dist")
+    let payload = Bytes.owned_from_slice("kovar-release-binary-payload-v0.4.0".as_bytes())
+    let entries: [1]TarArchiveEntry = [
+        TarArchiveEntry {
+            path: "bin/kovar-demo",
+            data: payload,
+            mode: 0o755,
+            mtime: 1_764_500_000,
+            kind: TarEntryKind.Regular,
+        },
+    ]
+
+    let summary = try create_tar_zst_bundle(out_dir, "demo.tar.zst", entries[0..1])
+    try expect_eq(summary.entry_count, 1)
+
+    with (fs: out_dir) {
+        let written = try context.fs.read_bounded("demo.tar.zst", max_bytes: 1.mb)
+        let count = try verify_tar_zst_archive(written.as_slice(), PackLimitsCfg {
+            max_output_mb: 8,
+            max_expansion_ratio: 50,
+            max_entries: 16,
+        })
+        try expect_eq(count, 1)
+    }
+}

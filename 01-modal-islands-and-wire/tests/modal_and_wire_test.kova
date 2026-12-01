@@ -1,0 +1,50 @@
+//! Unit tests, fuzz targets, and latency benchmarks for modal islands and RFC-0018 parsers.
+
+package wire_demo
+
+import std.testing.{Bench, black_box, expect_eq}
+
+test "FrozenIsland summary and generational SlotMap handle prevent stale ABA access" {
+    let topo = compile_frozen_topology(revision: 42)
+    let summary = summarize_frozen_topology(&topo)
+    try expect_eq(summary.revision, 42)
+    try expect_eq(summary.edge_count, 2)
+    try expect_eq(summary.total_weight, 220)
+
+    let mut table = SessionTable.create(capacity: 4)
+    let h1 = table.open(stream_id: 1, route_name: "edge-a")
+    try expect_eq(table.record_bytes(h1, 512), true)
+    let _ = table.close_session(h1)
+
+    // Reusing the underlying slot bumps its 32-bit generation; `h1` must no longer resolve.
+    let _h2 = table.open(stream_id: 2, route_name: "edge-b")
+    try expect_eq(table.record_bytes(h1, 128), false)
+}
+
+test "bitpack HTTP/2 header, zero-DOM JsonProject, and comptime DFA lexer" {
+    // 9-byte PING header (len=8, kind=0x06, flags=0x01, stream_id=0) + 8-byte payload
+    let raw_ping: [17]u8 = [0, 0, 8, 6, 1, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]
+    let frame = try decode_h2_frame(raw_ping[0..17])
+    try expect_eq(frame.kind, FrameKind.Ping)
+    try expect_eq(frame.flags, 1)
+    try expect_eq(frame.payload.len(), 8)
+
+    let raw_json = "{"noise":{"deep":[true,false,null]},"tenant":{"id":"t-99"},"request":{"model":"claude-4"}}".as_bytes()
+    let projected = try extract_route_envelope(raw_json)
+    try expect_eq(projected.tenant_id == "t-99".as_bytes(), true)
+    try expect_eq(projected.model == "claude-4".as_bytes(), true)
+
+    let n = try count_statsd_tokens("rpc.calls:120|c|#env:prod".as_bytes())
+    try expect_eq(n, 7)
+}
+
+fuzz "HTTP/2 bitpack frame decoder never traps on arbitrary wire bytes" (raw: []u8) {
+    let _ = decode_h2_frame(raw) catch |_| { return }
+}
+
+bench "zero-DOM JsonProject route extraction over 1 KiB envelope" (b: Bench) {
+    let payload = "{"tenant":{"id":"org-prod"},"padding":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","request":{"model":"gpt-5.2","priority":2}}".as_bytes()
+    b.iter(|| {
+        black_box(extract_route_envelope(payload))
+    })
+}

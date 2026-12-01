@@ -1,76 +1,76 @@
-package admin
+//! Root assembly, per-request `HttpMgr` arena wiring, and cancel-shielded WAL checkpoint shutdown.
+
+package admin_svc
 
 import std.mem.GlobalSlabMgr
-import std.net.http.{HttpServer, HttpMgr, Router, middleware}
+import std.net.http.{HttpMgr, HttpServer, Router, middleware}
 import std.obs.metrics.Registry
 import std.os.{env, signal}
-import std.runtime.{Runtime, ExitErr}
+import std.runtime.{ExitErr, Runtime}
 import std.sql.Pool
-import std.task.Supervisor
-import std.time.Duration
+import std.task.{Supervisor, with_cancel_shield}
 import x.sqlite.sqlite_driver
 
-// 装配完整路由树（拆分为独立函数供 main 与 TestServer 100% 同构复用）
-pub fn build_router(app: ref AdminApp, metrics: ref Registry) Router {
+/// Builds the HTTP route tree shared identically between `main()` and `TestServer`.
+pub fn build_router(app: ref AdminApp, metrics: ref Registry) -> Router {
     let mut router = Router.new()
 
-    // 挂载标准库内置通用治理中间件
     router.use(middleware.Recovery.new())
     router.use(middleware.AccessLog.new())
     router.use(middleware.Timeout.new(10.sec))
     router.use(middleware.ConcurrencyLimit.new(4096))
 
-    // 公开认证端点
     let mut pub_v1 = router.group("/api/v1/auth")
     pub_v1.post("/register", |req| app.handle_register(req))
     pub_v1.post("/login",    |req| app.handle_login(req))
     pub_v1.post("/refresh",  |req| app.handle_refresh(req))
 
-    // 登录态端点（Viewer 及以上均可访问）
     let mut authed_v1 = router.group("/api/v1")
     authed_v1.use_wrap(|next| RequireAuthMiddleware {
         auth: app.auth,
         min_role: Role.Viewer,
         next: next,
     })
-    authed_v1.get("/me",          |req| app.handle_me(req))
+    authed_v1.get("/me",           |req| app.handle_me(req))
     authed_v1.post("/auth/logout", |req| app.handle_logout(req))
 
-    // 管理员专属端点（强制 Role.Admin）
     let mut admin_v1 = router.group("/api/v1/admin")
     admin_v1.use_wrap(|next| RequireAuthMiddleware {
         auth: app.auth,
         min_role: Role.Admin,
         next: next,
     })
-    admin_v1.get("/users",       |req| app.handle_list_users(req))
+    admin_v1.get("/users",        |req| app.handle_list_users(req))
     admin_v1.patch("/users/{id}", |req| app.handle_patch_user(req))
 
-    // Prometheus / OpenMetrics 指标端点
     router.get("/metrics", |_| metrics.prometheus_handler())
-
     return router
 }
 
-pub fn main() Result[void, ExitErr] {
-    // 1. 显式创建进程根内存账本（512MB）与结构化协程主管（零全局可变单例）
+pub fn main() -> Result[void, ExitErr] {
     let root_mem = GlobalSlabMgr.create(budget: 512.mb)
     let root_sup = Supervisor.create(max_tasks: 16384)
 
-    Runtime.boot with (mem: root_mem, task: root_sup, err: root_sup) {
+    return Runtime.boot with (mem: root_mem, task: root_sup, err: root_sup) {
         let db_dsn = env.var("ADMIN_SQLITE_DSN") orelse "file:./admin_console.db"
         let jwt_seed = env.secret_var("ADMIN_ED25519_SEED") orelse {
             context.rng.random_secret_bytes(32)
         }
 
-        let pool = try Pool.connect(
+        using let mut pool = try Pool.connect(
             driver: sqlite_driver(),
             dsn: db_dsn,
             max_conns: 16,
         )
-        defer { pool.close() catch |_| {} }
+        defer {
+            // Shield final WAL passive checkpoint from sticky shutdown cancellation.
+            with_cancel_shield(timeout: 3.sec) {
+                pool.exec(sql"PRAGMA wal_checkpoint(TRUNCATE)") catch |_| {}
+            }
+        }
 
-        try bootstrap_sqlite(pool)
+        let repo = AdminRepo { db: pool }
+        try repo.bootstrap_sqlite()
 
         let metrics = new Registry.new()
         let auth_svc = new try AuthService.create(
@@ -80,18 +80,17 @@ pub fn main() Result[void, ExitErr] {
         )
 
         let app = new AdminApp {
-            repo: AdminRepo { db: pool },
+            repo: repo,
             auth: auth_svc,
             logins_total: metrics.counter("admin_logins_total"),
             req_latency_ms: metrics.histogram("admin_http_latency_ms"),
         }
 
         let router = build_router(app, metrics)
-
-        // HttpMgr 为每个入站请求分配独立 256KB ArenaMgr，请求结束 O(1) 整块回收
         let http_mgr = HttpMgr.create(per_req_arena: 256.kb, max_conns: 8192)
+
         with (http_mgr) {
-            context.trace.info("kovar admin-backend listening", (addr: "0.0.0.0:8080", db: db_dsn))
+            context.trace.info(log"admin_service listening addr=0.0.0.0:8080 db={db_dsn}")
             try HttpServer.listen_until_signal(
                 addr: "0.0.0.0:8080",
                 router: router,
@@ -99,5 +98,6 @@ pub fn main() Result[void, ExitErr] {
                 drain_timeout: 15.sec,
             )
         }
+        return Ok(void)
     }
 }

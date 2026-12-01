@@ -1,0 +1,13 @@
+//! Transactional HTTP admin backend backed by SQLite WAL and capability-scoped storage.
+
+pub const mod_info = Mod {
+    name: "admin_service",
+    fingerprint: 0x5c19_a740e82d3104,
+    version: "0.1.0",
+    kova: "0.4.0",
+    capabilities: [.net, .fs, .env],
+    deps: .{
+        sql: .workspace,
+        sqlite: .workspace,
+    },
+}

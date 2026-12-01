@@ -1,15 +1,19 @@
-# Kovar build & metadata artifacts
-.kovar-cache/
+# Kovar build cache, lockfile artifacts, and binary summaries
+.kova-cache/
+keel-out/
 target/
 *.bmeta
+*.sema.json
 *.bdoc
 *.kview
 
-# Local SQLite databases
+# Local SQLite databases and temporary bundles
 *.db
 *.db-shm
 *.db-wal
+*.tar.zst
+*.zip
 
-# Environment & secrets
+# Local environment overrides
 .env
 .env.local

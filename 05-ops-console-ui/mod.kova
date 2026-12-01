@@ -1,0 +1,12 @@
+//! Agent-first native/web operations console built on `std.ui` and symbolic `AgentBridge`.
+
+pub const mod_info = Mod {
+    name: "ops_console_ui",
+    fingerprint: 0x6b08_92e17c5a3f80,
+    version: "0.1.0",
+    kova: "0.4.0",
+    capabilities: [.net],
+    deps: .{
+        ui: .workspace,
+    },
+}

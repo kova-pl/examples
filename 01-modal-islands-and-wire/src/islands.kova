@@ -1,0 +1,162 @@
+//! World-graded modal `MemManager` islands (R1--R5) and generational `SlotMap` pools.
+//!
+//! Demonstrates:
+//! 1. Cyclic/DAG graph mutation inside `ArenaIsland[T]` using 8-byte `ref mut` pointers
+//!    with zero lifetime generics (`<'a>`) and zero per-object reference counting.
+//! 2. O(1) irreversible promotion to `FrozenIsland[T]` (`freeze(move island)`) for
+//!    lock-free multi-core sharing via viewpoint adaptation (`ref frozen T <: ref T`).
+//! 3. Explicit cross-island value promotion via `scratch.evacuate(dto)`.
+//! 4. Reusable object pooling with `SlotMap[Tag, T]` and 8-byte `Handle[Tag]`.
+
+package wire_demo
+
+import std.collections.{SlotMap, Handle, Vec}
+import std.fmt.{fmt_i64}
+import std.mem.{ArenaIsland, FrozenIsland}
+
+/// Phantom tag isolating session handles from all other SlotMap instances at compile time.
+pub struct SessionTag {}
+
+pub struct SessionEntry {
+    pub stream_id: u32,
+    pub route_name: String,
+    pub active_bytes: u64,
+}
+
+pub struct RouteNode {
+    pub name: String,
+    pub weight: u32,
+    pub fallback: Option[ref mut RouteNode],
+    pub edges: Vec[ref mut RouteNode],
+}
+
+pub struct TopologyRoot {
+    pub entry: Option[ref mut RouteNode],
+    pub revision: u64,
+}
+
+/// ModeCrossing pure-value summary safe to return out of any `with_mut` / `with_ref` block.
+pub struct TopologySummary {
+    pub revision: u64,
+    pub root_name: String,
+    pub total_weight: u64,
+    pub edge_count: usize,
+}
+
+/// Single read-only function accepting `ref RouteNode` (supertype of both `ref mut` and `ref frozen`).
+/// Compiles to a single `.bmeta` signature and a single machine-code body.
+@pure @no_alloc @no_suspend
+pub fn compute_subtree_weight(node: ref RouteNode) -> u64 {
+    let mut sum = u64.from(node.weight)
+    for child in node.edges {
+        sum += u64.from(child.weight)
+    }
+    if let Some(fb) = node.fallback {
+        sum += u64.from(fb.weight)
+    }
+    return sum
+}
+
+/// Builds a mutable routing graph inside an encapsulated `ArenaIsland` and freezes it in O(1).
+pub fn compile_frozen_topology(revision: u64) -> FrozenIsland[TopologyRoot] {
+    using let mut builder = ArenaIsland[TopologyRoot].create(
+        budget: 64.kb,
+        root: TopologyRoot { entry: None, revision: revision },
+    )
+
+    builder.with_mut(|root: ref mut TopologyRoot| -> void {
+        let canary = new RouteNode {
+            name: "us-east-canary",
+            weight: 20,
+            fallback: None,
+            edges: Vec[ref mut RouteNode].new(),
+        }
+        let primary = new RouteNode {
+            name: "us-east-primary",
+            weight: 80,
+            fallback: Some(canary),
+            edges: Vec[ref mut RouteNode].new(),
+        }
+        let ingress = new RouteNode {
+            name: "edge-ingress",
+            weight: 100,
+            fallback: Some(canary),
+            edges: Vec[ref mut RouteNode].new(),
+        }
+        ingress.edges.push(primary)
+        ingress.edges.push(canary)
+        root.entry = Some(ingress)
+    })
+
+    // `move builder` disarms the `using` guard and promotes the entire chunk chain in O(1)
+    // without traversing or rewriting individual heap objects.
+    return freeze(move builder)
+}
+
+/// Inspects a `FrozenIsland` using a temporary scratch arena and explicitly evacuates
+/// dynamic strings to the caller's memory manager before the scratch arena resets.
+pub fn summarize_frozen_topology(topo: ref FrozenIsland[TopologyRoot]) -> TopologySummary {
+    using let mut scratch = ArenaIsland[u8].create(budget: 16.kb, root: 0)
+
+    return scratch.with_mut(|_: ref mut u8| -> TopologySummary {
+        return topo.with_ref(|root: ref frozen TopologyRoot| -> TopologySummary {
+            // Viewpoint adaptation turns `Option[ref mut RouteNode]` into `Option[ref frozen RouteNode]`.
+            let Some(entry) = root.entry else {
+                return TopologySummary {
+                    revision: root.revision,
+                    root_name: "empty",
+                    total_weight: 0,
+                    edge_count: 0,
+                }
+            }
+
+            let label = entry.name ++ "@rev-" ++ fmt_i64(i64.from(root.revision))
+            let dto = TopologySummary {
+                revision: root.revision,
+                root_name: label,
+                total_weight: compute_subtree_weight(entry),
+                edge_count: entry.edges.len(),
+            }
+            // Explicit O(bytes) promotion across island boundary keeps tail-latency cost visible.
+            return scratch.evacuate(dto)
+        })
+    })
+}
+
+/// Demonstrates ABA-safe single-slot reuse via `SlotMap[SessionTag, SessionEntry]`.
+pub struct SessionTable {
+    slots: SlotMap[SessionTag, SessionEntry],
+}
+
+impl SessionTable {
+    pub fn create(capacity: usize) -> SessionTable {
+        return SessionTable {
+            slots: SlotMap[SessionTag, SessionEntry].with_capacity(capacity),
+        }
+    }
+
+    pub fn open(mut self, stream_id: u32, route_name: String) -> Handle[SessionTag] {
+        return self.slots.insert(SessionEntry {
+            stream_id: stream_id,
+            route_name: route_name,
+            active_bytes: 0,
+        })
+    }
+
+    @no_suspend
+    pub fn record_bytes(mut self, h: Handle[SessionTag], delta: u64) -> bool {
+        return self.slots.update(h, |mut entry| -> SessionEntry {
+            entry.active_bytes += delta
+            return entry
+        })
+    }
+
+    pub fn close_session(mut self, h: Handle[SessionTag]) -> Option[SessionEntry] {
+        return self.slots.remove(h)
+    }
+
+    @pure @no_alloc @no_suspend
+    pub fn get(self, h: Handle[SessionTag]) -> Option[SessionEntry] {
+        return self.slots.get(h)
+    }
+}

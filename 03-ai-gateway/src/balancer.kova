@@ -1,0 +1,106 @@
+//! Lock-safe Peak-EWMA load balancer with zero mutex-across-suspend tail-latency hazards.
+
+package aigateway
+
+import std.collections.Vec
+import std.sync.{Atomic, Mutex}
+import std.time.Duration
+
+struct EwmaState {
+    ewma_latency_us: f64,
+    decay_alpha: f64,
+}
+
+pub struct ProviderNode {
+    pub cfg: UpstreamProvider,
+    inflight: Atomic[u32],
+    stats: Mutex[EwmaState],
+}
+
+impl ProviderNode {
+    pub fn create(cfg: UpstreamProvider, initial_rtt: Duration) -> ProviderNode {
+        return ProviderNode {
+            cfg: cfg,
+            inflight: Atomic[u32].new(0),
+            stats: Mutex[EwmaState].new(EwmaState {
+                ewma_latency_us: f64.from(initial_rtt.to_micros()),
+                decay_alpha: 0.25,
+            }),
+        }
+    }
+
+    /// Computes `ewma_latency_us * (inflight + 1)`.
+    /// Marked `@no_suspend` so the compiler statically rejects holding `MutexGuard` across I/O.
+    @no_alloc @no_suspend
+    pub fn peak_ewma_score(self) -> f64 {
+        let active = f64.from(self.inflight.load(.Acquire))
+        let ewma_us = {
+            let guard = self.stats.lock()
+            guard.ewma_latency_us
+        }
+        return ewma_us * (active + 1.0)
+    }
+
+    @no_alloc @no_suspend
+    pub fn on_acquire(self) -> void {
+        let _ = self.inflight.fetch_add(1, .AcqRel)
+    }
+
+    @no_alloc @no_suspend
+    pub fn on_complete(self, sample: Duration, failed: bool) -> void {
+        let _ = self.inflight.fetch_sub(1, .AcqRel)
+        let penalty = if failed { 4.0 } else { 1.0 }
+        let sample_us = f64.from(sample.to_micros()) * penalty
+
+        let mut guard = self.stats.lock()
+        let alpha = guard.decay_alpha
+        guard.ewma_latency_us = alpha * sample_us + (1.0 - alpha) * guard.ewma_latency_us
+    }
+}
+
+pub struct PeakEwmaBalancer {
+    nodes: Vec[ref ProviderNode],
+    pub hedge_delay: Duration,
+}
+
+impl PeakEwmaBalancer {
+    pub fn create(nodes: Vec[ref ProviderNode], hedge_delay: Duration) -> PeakEwmaBalancer {
+        return PeakEwmaBalancer {
+            nodes: nodes,
+            hedge_delay: hedge_delay,
+        }
+    }
+
+    /// Selects the lowest-score primary node and an optional runner-up node for hedged racing.
+    @no_suspend
+    pub fn pick_primary_and_hedge(self) -> Option[(ref ProviderNode, Option[ref ProviderNode])] {
+        if self.nodes.is_empty() {
+            return None
+        }
+
+        let mut best_idx: usize = 0
+        let mut best_score: f64 = f64.MAX
+        let mut second_idx: Option[usize] = None
+        let mut second_score: f64 = f64.MAX
+
+        for (idx, node) in self.nodes.iter().enumerate() {
+            let score = node.peak_ewma_score()
+            if score < best_score {
+                second_score = best_score
+                second_idx = if idx > 0 { Some(best_idx) } else { None }
+                best_score = score
+                best_idx = idx
+            } else if score < second_score {
+                second_score = score
+                second_idx = Some(idx)
+            }
+        }
+
+        let primary = self.nodes[best_idx]
+        let backup = match second_idx {
+            Some(i) => Some(self.nodes[i]),
+            None => None,
+        }
+        return Some((primary, backup))
+    }
+}

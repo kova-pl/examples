@@ -1,0 +1,109 @@
+//! Explicit unidirectional UI state, `SelectorHandle` O(1) row selection, and `@sensitive` policy.
+//!
+//! Demonstrates RFC-0003, RFC-0004, RFC-0006, and RFC-0010:
+//! 1. Key-narrowed `SelectorHandle`: moving selection in a 10,000-row table updates at most 2 leaf
+//!    paint slots (`DIRTY_PAINT`) with zero O(N) row evaluation and zero layout reflow.
+//! 2. `@sensitive` dual-blind privacy: `SecretString` fields enforce `AgentPolicy.Redacted` in
+//!    `snapshot`/`query` outputs so external AI agents never observe raw credentials.
+//! 3. Causal `ChangeSource` provenance (`Human` vs `Agent`) enabling surgical `undo_source(.Agent)`.
+
+package ops_ui
+
+import std.collections.Vec
+import std.config.SecretString
+import std.ui.{
+    AgentPolicy, ChangeMeta, ChangeSource, History, ReactiveGraph, SelectorHandle, SignalHandle, UiClock, UiKey,
+}
+
+@derive(Eq, Debug, Json)
+pub enum RouteStatus {
+    Healthy,
+    Draining,
+    Degraded,
+}
+
+pub struct UpstreamRow {
+    pub key: UiKey,
+    pub provider_id: String,
+    pub region: String,
+    pub p99_ms: u32,
+    pub traffic_weight: u32,
+    pub status: RouteStatus,
+}
+
+pub struct ConsoleModel {
+    pub graph: ReactiveGraph,
+    pub clock: UiClock,
+    pub history: History[Vec[UpstreamRow]],
+    pub selected_row: SignalHandle[Option[UiKey]],
+    pub row_selector: SelectorHandle,
+    pub filter_query: SignalHandle[String],
+    /// `@sensitive` statically binds this field to `AgentPolicy.Redacted` in `AgentSchema`.
+    @sensitive
+    pub admin_api_token: SecretString,
+    pub rows: Vec[UpstreamRow],
+}
+
+impl ConsoleModel {
+    pub fn create(initial_rows: Vec[UpstreamRow], token: SecretString) -> ConsoleModel {
+        let mut graph = ReactiveGraph.new()
+        let selected = graph.create_signal[Option[UiKey]](None)
+        let selector = graph.create_selector(selected)
+        let filter = graph.create_signal[String]("")
+
+        return ConsoleModel {
+            graph: graph,
+            clock: UiClock.new(),
+            history: History[Vec[UpstreamRow]].new(max_entries: 64),
+            selected_row: selected,
+            row_selector: selector,
+            filter_query: filter,
+            admin_api_token: token,
+            rows: initial_rows,
+        }
+    }
+
+    /// Pure synchronous validator required by `W1222` (`ui-non-void-handler` zero-blocking rule).
+    @pure @no_alloc @no_suspend
+    pub fn validate_weight(weight: u32) -> Result[void, String] {
+        if weight > 100 {
+            return Err("traffic_weight must be between 0 and 100")
+        }
+        return Ok(void)
+    }
+
+    /// Selects a row without stealing `HumanFocus` when invoked from `ChangeSource.Agent`.
+    @no_suspend
+    pub fn select_provider(mut self, key: UiKey, meta: ChangeMeta) -> void {
+        self.graph.set_signal_with_source(self.selected_row, Some(key), meta.source)
+    }
+
+    /// Mutates traffic weight while recording causal provenance (`Human` vs `Agent`) for selective undo.
+    pub fn set_traffic_weight(
+        mut self,
+        target_key: UiKey,
+        new_weight: u32,
+        meta: ChangeMeta,
+    ) -> Result[void, String] {
+        try Self.validate_weight(new_weight)
+        self.history.record_snapshot(self.rows.clone(), meta.source, label: "set_traffic_weight")
+
+        for mut row in self.rows.iter_mut() {
+            if row.key == target_key {
+                row.traffic_weight = new_weight
+                row.status = if new_weight == 0 { RouteStatus.Draining } else { RouteStatus.Healthy }
+                return Ok(void)
+            }
+        }
+        return Err("provider row not found")
+    }
+
+    /// Reverts only mutations initiated by an external AI agent while preserving human edits.
+    pub fn undo_last_agent_action(mut self) -> bool {
+        if let Some(restored) = self.history.undo_source(ChangeSource.Agent) {
+            self.rows = restored
+            return true
+        }
+        return false
+    }
+}

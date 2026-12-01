@@ -1,0 +1,66 @@
+//! Pure `.env` snapshot loading (`std.dotenv`), `x.toml` manifest decoding, and safe CSV BOM export.
+
+package safepack
+
+import std.bytes.Bytes
+import std.collections.Vec
+import std.csv.{CsvWriteOptions, csv_encode_rows}
+import std.dotenv.{DotenvDoc, DotenvError, parse_dotenv}
+import std.os.EnvSnapshot
+import x.toml
+
+@derive(Json, SerializeShape, DeserializeShape)
+pub struct PackLimitsCfg {
+    pub max_output_mb: u32 = 64,
+    pub max_expansion_ratio: u32 = 100,
+    pub max_entries: u32 = 4096,
+}
+
+@derive(Json, SerializeShape, DeserializeShape)
+pub struct ReleaseManifest {
+    pub package_name: String,
+    pub version: String,
+    pub include_globs: Vec[String],
+    pub limits: PackLimitsCfg = PackLimitsCfg {},
+}
+
+@derive(SerializeShape)
+pub struct BomRecord {
+    pub path: String,
+    pub size_bytes: u64,
+    pub blake3_hex: String,
+}
+
+pub enum ConfigErr {
+    Dotenv(DotenvError),
+    Toml(String),
+    Csv(String),
+}
+
+/// Parses `.env` text purely into an immutable `EnvSnapshot` without calling `setenv()`.
+/// Subshell expansion syntax (`$(...)` or unescaped backticks) fails deterministically.
+@pure
+pub fn load_hermetic_env(raw_dotenv: String) -> Result[EnvSnapshot, ConfigErr] {
+    let doc: DotenvDoc = parse_dotenv(raw_dotenv) catch |err| {
+        return Err(ConfigErr.Dotenv(err))
+    }
+    return doc.to_env_snapshot() catch |err| {
+        return Err(ConfigErr.Dotenv(err))
+    }
+}
+
+@pure
+pub fn decode_release_manifest(raw_toml: String) -> Result[ReleaseManifest, ConfigErr] {
+    return toml.decode[ReleaseManifest](raw_toml) catch |err| {
+        return Err(ConfigErr.Toml(err.message()))
+    }
+}
+
+/// Renders a spreadsheet-safe Bill of Materials CSV neutralizing `=`, `+`, `-`, and `@` prefixes.
+@pure
+pub fn render_safe_bom_csv(rows: []BomRecord) -> Result[Bytes, ConfigErr] {
+    let opts = CsvWriteOptions.safe_spreadsheet()
+    return csv_encode_rows[BomRecord](rows, opts) catch |err| {
+        return Err(ConfigErr.Csv(err.message()))
+    }
+}

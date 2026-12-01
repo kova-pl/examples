@@ -1,0 +1,78 @@
+//! Zero-margin perceptual layout (`Surface` / `Stack` / `DataTable`) and `AgentBridge` wiring.
+//!
+//! Layout spacing uses perceptual spacing tokens (`Space.Md`, `Space.Lg`) on parent containers;
+//! individual child widgets carry zero external margin, preventing sibling margin collapse bugs.
+
+package ops_ui
+
+import std.fmt.{fmt_i64}
+import std.ui.{
+    AgentBridge, AgentPolicy, Badge, Button, DataTable, Field, Rx, Space, Stack, Surface, Text, Tone, ViewNode,
+}
+
+/// Renders the operations console view tree and exports a zero-crawl `AgentSchema` descriptor.
+pub fn render_console_view(model: ref ConsoleModel) -> ViewNode {
+    return Surface.card(padding: Space.Lg, tone: Tone.Neutral, children: [
+        Stack.vertical(gap: Space.Md, children: [
+            Stack.horizontal(gap: Space.Sm, align: .Center, children: [
+                Text.heading("AI Gateway Upstream Fleet"),
+                Badge.pill("120Hz Native + WebMCP Ready", tone: Tone.Accent),
+            ]),
+
+            // Dual-blind redacted credential field: visible as masked dots to humans,
+            // strictly `AgentPolicy.Redacted` (`[REDACTED]`) over the symbolic AgentBridge.
+            Field.secret(
+                id: "gateway-admin-token",
+                label: "Gateway Admin Token",
+                policy: AgentPolicy.Redacted,
+            ),
+
+            // Virtualized DataTable using `Rx.selected(model.row_selector, row.key)` for O(1) paint updates.
+            DataTable.virtualized(
+                id: "upstream-table",
+                total_rows: model.rows.len(),
+                row_builder: |idx: usize| -> ViewNode {
+                    let row = model.rows[idx]
+                    return DataTable.row(
+                        key: row.key,
+                        selected: Rx.selected(model.row_selector, row.key),
+                        cells: [
+                            Text.body(row.provider_id),
+                            Text.mono(row.region),
+                            Text.mono(fmt_i64(i64.from(row.p99_ms)) ++ " ms"),
+                            Text.mono(fmt_i64(i64.from(row.traffic_weight)) ++ "%"),
+                        ],
+                    )
+                },
+            ),
+
+            // Destructive traffic-drain action gated by `AgentPolicy.RequireApproval` when called by an Agent.
+            Stack.horizontal(gap: Space.Sm, children: [
+                Button.secondary(
+                    id: "btn-drain-selected",
+                    label: "Drain Selected Provider",
+                    agent_policy: AgentPolicy.RequireApproval,
+                ),
+                Button.ghost(
+                    id: "btn-undo-agent",
+                    label: "Undo Last Agent Action",
+                    agent_policy: AgentPolicy.Allow,
+                ),
+            ]),
+        ]),
+    ])
+}
+
+/// Attaches the 3-tool symbolic bridge (`snapshot`, `query`, `act`) to `ConsoleModel`.
+pub fn bind_agent_bridge(model: ref mut ConsoleModel) -> AgentBridge {
+    let mut bridge = AgentBridge.from_view(render_console_view(model))
+    bridge.on_query("upstream-table", |filter_str: String| {
+        return model.rows.filter_json(|r| r.provider_id.contains(filter_str) || r.region.contains(filter_str))
+    })
+    bridge.on_act("set_traffic_weight", |args, meta| {
+        let key = try args.get_ui_key("key")
+        let weight = try args.get_u32("weight")
+        return model.set_traffic_weight(key, weight, meta)
+    })
+    return bridge
+}

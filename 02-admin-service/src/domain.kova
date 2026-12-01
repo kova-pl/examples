@@ -1,12 +1,13 @@
-package admin
+//! Pure-value domain models, redacted `SecretBytes` credentials, and three-state `Patch[T]` DTOs.
+
+package admin_svc
 
 import std.crypto.SecretBytes
-import std.encoding.json.{json, Patch}
+import std.encoding.json.{Patch}
 import std.sql.FromRow
 import std.uuid.Uuid
-import std.validate.validate
 
-@value @derive(Eq, Debug, Json)
+@derive(Eq, Debug, Json)
 pub enum Role {
     @json(rename: "admin")
     Admin,
@@ -17,7 +18,8 @@ pub enum Role {
 }
 
 impl Role {
-    @pure @no_alloc pub fn as_str(self) String {
+    @pure @no_alloc @no_suspend
+    pub fn as_str(self) -> String {
         return match self {
             .Admin => "admin",
             .Editor => "editor",
@@ -25,7 +27,8 @@ impl Role {
         }
     }
 
-    @pure @no_alloc pub fn from_db(raw: String) Result[Role, DomainErr] {
+    @pure @no_alloc @no_suspend
+    pub fn from_db(raw: String) -> Result[Role, DomainErr] {
         return match raw {
             "admin" => Ok(Role.Admin),
             "editor" => Ok(Role.Editor),
@@ -34,7 +37,8 @@ impl Role {
         }
     }
 
-    @pure @no_alloc pub fn permits(self, required: Role) bool {
+    @pure @no_alloc @no_suspend
+    pub fn permits(self, required: Role) -> bool {
         let rank = match self {
             .Admin => 3,
             .Editor => 2,
@@ -49,8 +53,9 @@ impl Role {
     }
 }
 
-// 注册入参：password 使用 SecretBytes，Display/Debug/日志自动脱敏为 "[REDACTED]"
-@value @derive(Json, Validate)
+/// `SecretBytes` guarantees `[REDACTED]` formatting in logs/traces and zeroes memory on arena reset.
+@derive(Json, Validate)
+@json(rename_all: .snake_case, strict_unknown_fields: true)
 pub struct RegisterReq {
     @validate(email: true, max_len: 128)
     pub email: String,
@@ -62,35 +67,30 @@ pub struct RegisterReq {
     pub password: SecretBytes,
 }
 
-@value @derive(Json, Validate)
+@derive(Json, Validate)
+@json(rename_all: .snake_case, strict_unknown_fields: true)
 pub struct LoginReq {
     @validate(min_len: 3, max_len: 128)
     pub account: String,
     pub password: SecretBytes,
 }
 
-@value @derive(Json)
+@derive(Json)
+@json(rename_all: .snake_case, strict_unknown_fields: true)
 pub struct RefreshReq {
-    @json(rename: "refresh_token")
     pub refresh_token: SecretBytes,
 }
 
-// REST PATCH 局部更新：利用标准库 Patch[T] 彻底区分“未传该字段”与“显式置空”
-@value @derive(Json)
+/// `Patch[T]` distinguishes omitted JSON keys (`.Absent`) from explicit `null` (`.Null`) and `.Value(v)`.
+@derive(Json)
+@json(rename_all: .snake_case, strict_unknown_fields: true)
 pub struct UpdateUserPatchReq {
     pub role: Patch[Role] = .Absent,
     pub disabled: Patch[bool] = .Absent,
 }
 
-@value @derive(Json)
-pub struct AuthTokensResp {
-    pub access_token: String,
-    pub refresh_token: String,
-    pub expires_in_sec: u64,
-    pub user: UserView,
-}
-
-@value @derive(Json)
+@derive(Json)
+@json(rename_all: .snake_case)
 pub struct UserView {
     pub id: Uuid,
     pub email: String,
@@ -100,7 +100,16 @@ pub struct UserView {
     pub created_at_ms: i64,
 }
 
-@value @derive(FromRow)
+@derive(Json)
+@json(rename_all: .snake_case)
+pub struct AuthTokensResp {
+    pub access_token: String,
+    pub refresh_token: String,
+    pub expires_in_sec: u64,
+    pub user: UserView,
+}
+
+@derive(FromRow)
 pub struct UserRow {
     pub id: String,
     pub email: String,
@@ -113,7 +122,8 @@ pub struct UserRow {
 }
 
 impl UserRow {
-    @pure pub fn to_view(self) Result[UserView, DomainErr] {
+    @pure
+    pub fn to_view(self) -> Result[UserView, DomainErr] {
         let uid = Uuid.parse(self.id) catch |_| {
             return Err(DomainErr.InvalidUuid(self.id))
         }
@@ -129,7 +139,7 @@ impl UserRow {
     }
 }
 
-@value @derive(Debug)
+@derive(Debug)
 pub enum DomainErr {
     AccountAlreadyExists,
     InvalidCredentials,

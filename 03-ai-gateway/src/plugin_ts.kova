@@ -1,0 +1,99 @@
+//! Zero-build TypeScript 7.0 / ES2026 policy plugin host (`x.script.ts`).
+//!
+//! Compiles tenant guardrails once into an immutable `FrozenIsland[ScriptModule]` and executes
+//! per-request hooks inside a 2 MiB `ArenaIsland` wrapped by `std.err.isolate`, guaranteeing
+//! zero ambient I/O (`fetch`/`process`/`require` absent) and clean recovery on memory or fuel traps.
+
+package aigateway
+
+import std.collections.Vec
+import std.err.{TrapKind, isolate}
+import std.mem.{ArenaIsland, FrozenIsland}
+import x.script.{HostCallCtx, SandboxLimits, ScriptErrKind, ScriptError, ScriptModule, ScriptValue}
+import x.script.ts.{TsRuntime, compile_frozen_ts}
+
+@derive(Json)
+pub struct PolicyDecision {
+    pub allow: bool,
+    pub status_code: u16 = 200,
+    pub rewritten_model: Option[String] = None,
+    pub reason: String = "ok",
+}
+
+pub enum PluginFault {
+    Rejected(status: u16, reason: String),
+    QuotaExceeded,
+    RuntimeAborted(String),
+}
+
+/// Explicit capability-scoped host callback exposed to TypeScript policy modules.
+fn host_is_enterprise_tenant(ctx: HostCallCtx, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    if args.is_empty() || !args[0].is_string() {
+        return Err(ScriptError.runtime(ScriptErrKind.HostError, "TypeError", "tenant string expected"))
+    }
+    let tenant = ctx.realm.atoms.resolve(args[0].atom_id())
+    return Ok(ScriptValue.from_bool(tenant.starts_with("ent-")))
+}
+
+pub struct TsPolicyChain {
+    frozen_module: FrozenIsland[ScriptModule],
+    limits: SandboxLimits,
+    per_eval_arena_bytes: usize,
+}
+
+impl TsPolicyChain {
+    /// Parses, type-strips, and compiles TypeScript 7.0 source into an O(1)-frozen bytecode island.
+    pub fn compile_ts(filename: String, ts_source: String, quota_bytes: usize) -> Result[TsPolicyChain, ScriptError] {
+        let frozen_mod = try compile_frozen_ts(filename, ts_source)
+        return Ok(TsPolicyChain {
+            frozen_module: frozen_mod,
+            limits: SandboxLimits {
+                fuel: 50_000,
+                max_call_depth: 32,
+                max_objects: 4096,
+            },
+            per_eval_arena_bytes: quota_bytes,
+        })
+    }
+
+    /// Evaluates `onChatRequest` inside an isolated scratch island.
+    /// Even if a tenant script triggers an allocation bomb, `isolate` catches `TrapKind.QuotaExceeded`
+    /// and discards the scratch island in O(1) with zero dirty state in the gateway process.
+    pub fn evaluate_request(
+        self,
+        mut req: ChatCompletionReq,
+        raw_req_json: String,
+        tenant_id: String,
+    ) -> Result[ChatCompletionReq, PluginFault] {
+        let isolated = isolate(|| -> Result[PolicyDecision, ScriptError] {
+            using let mut scratch = ArenaIsland[u8].create(budget: self.per_eval_arena_bytes, root: 0)
+            return scratch.with_mut(|_: ref mut u8| -> Result[PolicyDecision, ScriptError] {
+                let mut rt = TsRuntime.from_frozen(&self.frozen_module, self.limits)
+                rt.register_host_fn("hostIsEnterpriseTenant", host_is_enterprise_tenant)
+
+                let decision = try rt.call_json[PolicyDecision](
+                    "onChatRequest",
+                    (request_json: raw_req_json, tenant_id: tenant_id),
+                )
+                return Ok(scratch.evacuate(decision))
+            })
+        })
+
+        return match isolated {
+            Ok(Ok(decision)) => {
+                if !decision.allow {
+                    return Err(PluginFault.Rejected(status: decision.status_code, reason: decision.reason))
+                }
+                if let Some(target_model) = decision.rewritten_model {
+                    req.model = target_model
+                }
+                Ok(req)
+            }
+            Ok(Err(script_err)) => Err(PluginFault.RuntimeAborted(script_err.message)),
+            Err(trap) => match trap.kind {
+                TrapKind.QuotaExceeded => Err(PluginFault.QuotaExceeded),
+                _ => Err(PluginFault.RuntimeAborted("script sandbox trap")),
+            },
+        }
+    }
+}

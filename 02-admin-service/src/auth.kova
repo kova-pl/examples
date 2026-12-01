@@ -1,0 +1,177 @@
+//! Argon2id password hashing, Ed25519 access tokens, and typed `Key[AuthPrincipal]` middleware.
+
+package admin_svc
+
+import std.bytes.Bytes
+import std.context.Key
+import std.crypto.{SecretBytes, argon2id, blake3, ed25519}
+import std.encoding.{base64, json}
+import std.net.http.{HttpErr, HttpRequest, HttpResponse, Status}
+import std.rpc.Service
+import std.time.Duration
+import std.uuid.Uuid
+
+/// Strongly-typed scoped context slot replacing untyped string-keyed request maps.
+pub struct AuthPrincipal {
+    pub user_id: Uuid,
+    pub username: String,
+    pub role: Role,
+    pub session_id: Uuid,
+}
+
+pub const AUTH_KEY: Key[AuthPrincipal] = Key[AuthPrincipal] {}
+
+@derive(Json)
+struct AccessClaims {
+    sub: Uuid,
+    usr: String,
+    role: Role,
+    sid: Uuid,
+    iat: i64,
+    exp: i64,
+}
+
+pub enum AuthErr {
+    InvalidSeed,
+    HashFailed,
+    MalformedToken,
+    SignatureInvalid,
+    TokenExpired,
+}
+
+pub struct IssuedTokens {
+    pub access_token: String,
+    pub refresh_token: String,
+    pub refresh_blake3: Bytes,
+    pub refresh_exp_ms: i64,
+}
+
+pub struct AuthService {
+    signing_key: ed25519.SigningKey,
+    verify_key: ed25519.VerifyingKey,
+    access_ttl: Duration,
+    refresh_ttl: Duration,
+}
+
+impl AuthService {
+    pub fn create(seed: SecretBytes, access_ttl: Duration, refresh_ttl: Duration) -> Result[AuthService, AuthErr] {
+        let kp = ed25519.KeyPair.from_seed(seed) catch |_| {
+            return Err(AuthErr.InvalidSeed)
+        }
+        return Ok(AuthService {
+            signing_key: kp.signing,
+            verify_key: kp.verifying,
+            access_ttl: access_ttl,
+            refresh_ttl: refresh_ttl,
+        })
+    }
+
+    pub fn hash_password(self, raw: SecretBytes) -> Result[String, AuthErr] {
+        let params = argon2id.Params { m_cost_kb: 19456, t_cost: 2, p_cost: 1 }
+        return argon2id.hash_encoded(raw, params) catch |_| {
+            return Err(AuthErr.HashFailed)
+        }
+    }
+
+    @pure
+    pub fn verify_password(self, raw: SecretBytes, encoded_hash: String) -> bool {
+        return argon2id.verify_encoded(raw, encoded_hash)
+    }
+
+    /// Issues a short-lived signed Ed25519 token and a 32-byte random refresh token.
+    /// Only the BLAKE3 digest of the refresh token is persisted in SQLite.
+    pub fn issue_token_pair(self, user: UserView, session_id: Uuid) -> Result[IssuedTokens, AuthErr] {
+        let now_sec = context.clock.wall_now().epoch_secs()
+        let exp_sec = now_sec + i64.from(self.access_ttl.to_secs())
+
+        let claims = AccessClaims {
+            sub: user.id,
+            usr: user.username,
+            role: user.role,
+            sid: session_id,
+            iat: now_sec,
+            exp: exp_sec,
+        }
+        let payload_bytes = json.marshal_bytes(claims)
+        let sig = self.signing_key.sign(payload_bytes.as_slice())
+        let access_tok = base64.url_encode(payload_bytes.as_slice()) ++ "." ++ base64.url_encode(sig.as_bytes())
+
+        let raw_refresh = context.rng.random_secret_bytes(32)
+        let refresh_str = base64.url_encode_secret(raw_refresh)
+        let refresh_hash = blake3.hash_secret(raw_refresh).as_bytes()
+        let refresh_exp_ms = context.clock.wall_now().epoch_millis() + i64.from(self.refresh_ttl.to_millis())
+
+        return Ok(IssuedTokens {
+            access_token: access_tok,
+            refresh_token: refresh_str,
+            refresh_blake3: refresh_hash,
+            refresh_exp_ms: refresh_exp_ms,
+        })
+    }
+
+    @pure
+    pub fn hash_refresh_token(self, token: SecretBytes) -> Bytes {
+        return blake3.hash_secret(token).as_bytes()
+    }
+
+    pub fn verify_access_token(self, token_view: String) -> Result[AuthPrincipal, AuthErr] {
+        let Some((b64_payload, b64_sig)) = token_view.split_once(".") else {
+            return Err(AuthErr.MalformedToken)
+        }
+        let payload = base64.url_decode(b64_payload) catch |_| return Err(AuthErr.MalformedToken)
+        let sig_bytes = base64.url_decode(b64_sig) catch |_| return Err(AuthErr.MalformedToken)
+
+        if !self.verify_key.verify(payload.as_slice(), sig_bytes.as_slice()) {
+            return Err(AuthErr.SignatureInvalid)
+        }
+
+        let claims = json.unmarshal[AccessClaims](payload.as_slice()) catch |_| {
+            return Err(AuthErr.MalformedToken)
+        }
+        if context.clock.wall_now().epoch_secs() >= claims.exp {
+            return Err(AuthErr.TokenExpired)
+        }
+
+        return Ok(AuthPrincipal {
+            user_id: claims.sub,
+            username: claims.usr,
+            role: claims.role,
+            session_id: claims.sid,
+        })
+    }
+}
+
+/// Composable HTTP authentication middleware pushing `AuthPrincipal` onto a 16-byte stack frame.
+pub struct RequireAuthMiddleware[Next: Service[HttpRequest, Resp = HttpResponse, Err = HttpErr]] {
+    pub auth: ref AuthService,
+    pub min_role: Role,
+    pub next: Next,
+}
+
+impl[Next: Service[HttpRequest, Resp = HttpResponse, Err = HttpErr]] Service[HttpRequest]
+    for RequireAuthMiddleware[Next]
+{
+    type Resp = HttpResponse
+    type Err = HttpErr
+
+    pub fn call(self, req: HttpRequest) -> Result[HttpResponse, HttpErr] {
+        let bearer = req.headers().bearer_token() orelse {
+            return Ok(HttpResponse.json_err(Status.Unauthorized, "missing Authorization Bearer header"))
+        }
+
+        let principal = self.auth.verify_access_token(bearer.to_string()) catch |_| {
+            return Ok(HttpResponse.json_err(Status.Unauthorized, "invalid or expired access token"))
+        }
+
+        if !principal.role.permits(self.min_role) {
+            return Ok(HttpResponse.json_err(
+                Status.Forbidden,
+                "insufficient role: required " ++ self.min_role.as_str(),
+            ))
+        }
+
+        with (AUTH_KEY: principal) {
+            return self.next.call(req)
+        }
+    }
+}

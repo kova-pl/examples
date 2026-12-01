@@ -1,0 +1,114 @@
+//! Deterministic simulation tests for hedged tail-latency failover and TypeScript quota isolation.
+
+package aigateway
+
+import std.cache.Cache
+import std.collections.{Map, Vec}
+import std.crypto.{SecretBytes, blake3}
+import std.net.http.{HttpResponse, Router, Status}
+import std.net.http.test.TestServer
+import std.obs.metrics.Registry
+import std.testing.{expect_eq, sim}
+import std.time
+
+test.sim "hedged routing beats a 900ms primary latency spike in ~240ms virtual time" (u: sim.Universe) {
+    let mut slow_router = Router.new()
+    slow_router.post("/v1/chat/completions", |_| {
+        try time.sleep(900.ms)
+        return Ok(HttpResponse.json_raw(Status.Ok, """{
+            "id":"chatcmpl-slow","model":"gpt-5.2","provider_id":"slow",
+            "choices":[{"index":0,"message":{"role":"assistant","content":"from-slow"},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":8,"completion_tokens":4,"total_tokens":12}
+        }"""))
+    })
+    using let mut slow_up = try TestServer.start_in(u, slow_router)
+
+    let mut fast_router = Router.new()
+    fast_router.post("/v1/chat/completions", |_| {
+        try time.sleep(40.ms)
+        return Ok(HttpResponse.json_raw(Status.Ok, """{
+            "id":"chatcmpl-fast","model":"gpt-5.2","provider_id":"fast",
+            "choices":[{"index":0,"message":{"role":"assistant","content":"from-hedged-backup"},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":8,"completion_tokens":4,"total_tokens":12}
+        }"""))
+    })
+    using let mut fast_up = try TestServer.start_in(u, fast_router)
+
+    let mut nodes = Vec[ref ProviderNode].new()
+    nodes.push(new ProviderNode.create(UpstreamProvider {
+        id: "primary-spike",
+        base_url: slow_up.base_url(),
+        upstream_model: "gpt-5.2",
+        api_key: SecretBytes.from_str("sk-1"),
+    }, initial_rtt: 50.ms))
+    nodes.push(new ProviderNode.create(UpstreamProvider {
+        id: "backup-healthy",
+        base_url: fast_up.base_url(),
+        upstream_model: "gpt-5.2",
+        api_key: SecretBytes.from_str("sk-2"),
+    }, initial_rtt: 80.ms))
+
+    let vkey = SecretBytes.from_str("vk-sim-key")
+    let mut vkeys = Map[blake3.Digest, String].new()
+    vkeys.put(blake3.hash_secret(vkey), "ent-sim")
+
+    let metrics = new Registry.new()
+    let hedged_counter = metrics.counter("sim_hedged_wins")
+    let pass_ts = "export function onChatRequest(_i: unknown) { return { allow: true, status_code: 200, reason: 'ok' }; }"
+
+    let engine = new GatewayEngine {
+        client: u.http_client(),
+        balancer: PeakEwmaBalancer.create(nodes, hedge_delay: 200.ms),
+        plugins: try TsPolicyChain.compile_ts("pass.ts", pass_ts, quota_bytes: 2.mb),
+        prompt_cache: Cache.create(max_entries: 128, ttl: 5.min),
+        virtual_keys: vkeys,
+        cache_hits: metrics.counter("sim_cache_hits"),
+        hedged_wins: hedged_counter,
+        plugin_rejects: metrics.counter("sim_plugin_rejects"),
+        upstream_ttft_ms: metrics.histogram("sim_ttft"),
+    }
+
+    let mut gw_router = Router.new()
+    gw_router.post("/v1/chat/completions", |req| engine.handle_chat_completions(req))
+    using let mut gw = try TestServer.start_in(u, gw_router)
+
+    let t0 = context.clock.monotonic_now()
+    using let mut resp = try gw.client()
+        .post("/v1/chat/completions")
+        .bearer_secret(vkey)
+        .json_body((
+            model: "gpt-5.2",
+            temperature: 0.0,
+            messages: [(role: "user", content: "Hello Kovar!")],
+        ))
+        .send()
+
+    let elapsed = context.clock.monotonic_now() - t0
+    let body = try resp.decode_json[ChatCompletionResp](max_bytes: 64.kb)
+
+    try expect_eq(body.provider_id, "backup-healthy")
+    try expect_eq(hedged_counter.value(), 1)
+    try expect_eq(elapsed < 300.ms, true)
+}
+
+test "std.err.isolate contains a runaway TypeScript allocation bomb within its 256 KiB scratch island" {
+    let bomb_ts = """
+    export function onChatRequest(_input: unknown) {
+      const chunks: string[] = [];
+      while (true) {
+        chunks.push("x".repeat(65536));
+      }
+    }
+    """
+    let chain = try TsPolicyChain.compile_ts("bomb.ts", bomb_ts, quota_bytes: 256.kb)
+    let req = ChatCompletionReq {
+        model: "gpt-5.2",
+        messages: Vec[ChatMessage].new(),
+    }
+    let res = chain.evaluate_request(req, "{"model":"gpt-5.2","messages":[]}", "tenant-rogue")
+    let trapped_quota = match res {
+        Err(PluginFault.QuotaExceeded) => true,
+        _ => false,
+    }
+    try expect_eq(trapped_quota, true)
+}
