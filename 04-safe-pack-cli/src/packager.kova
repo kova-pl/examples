@@ -1,12 +1,13 @@
-//! Pure-Kovar streaming `Tar` + `zstd` bundler and bomb/traversal-confined `Zip`/`Tar` extractor.
+//! Pure-Kovar streaming `Tar` + `ZstdCompressor` bundler, `@no_alloc` `LZ4` index codec,
+//! and bomb/traversal-confined `Zip`/`Tar` extractor (KOV-71).
 
 package safepack
 
 import std.bytes.{ByteBuffer, Bytes}
 import std.collections.Vec
 import std.compress.{
-    CompressErr, DecompressLimits, TarArchiveEntry, TarEntryKind, TarReader, TarWriter, ZipReader, zstd_compress,
-    zstd_decompress_bounded,
+    CompressErr, DecompressLimits, TarArchiveEntry, TarReader, TarWriter, ZipReader, ZstdCompressor,
+    compress_stream, lz4_block_compress_into, lz4_block_decompress_into, zstd_decompress_bounded,
 }
 import std.crypto.blake3
 import std.fs.{AtomicFile, Dir, IoErr}
@@ -23,19 +24,38 @@ pub struct BundleSummary {
     pub bom_csv: Bytes,
 }
 
-/// Packs `entries` into a deterministic `.tar.zst` bundle inside `out_dir` using `AtomicFile`.
+/// Compresses a compact binary index block into caller-owned `out_buf` with zero heap allocation.
+///
+/// @invariant(
+///     refs=[ByteBuffer, CompressErr],
+///     verified_by=[test "@no_alloc LZ4 caller-buffer block codec round-trips index bytes cleanly"]
+/// ) Operates strictly inside pre-allocated `out_buf` / `in_buf` slices (`0` heap allocations on hot paths).
+@no_alloc
+@no_suspend
+pub fn pack_index_block_lz4(out_buf: ByteBuffer, in_buf: ByteBuffer, len: i64) -> Result[void, CompressErr] {
+    return lz4_block_compress_into(out_buf, in_buf, 0, len)
+}
+
+@no_alloc
+@no_suspend
+pub fn unpack_index_block_lz4(
+    out_buf: ByteBuffer,
+    in_buf: ByteBuffer,
+    len: i64,
+    limits: DecompressLimits,
+) -> Result[void, CompressErr] {
+    return lz4_block_decompress_into(out_buf, in_buf, 0, len, limits)
+}
+
+/// Streams POSIX PAX `Tar` entries directly through `ZstdCompressor` into `AtomicFile` inside `out_dir`
+/// without buffering an unbounded uncompressed `.tar` image in process RSS.
 pub fn create_tar_zst_bundle(
     out_dir: Dir,
     bundle_name: String,
     entries: []TarArchiveEntry,
 ) -> Result[BundleSummary, PackErr] {
-    let mut tar_writer = TarWriter.new()
-    defer tar_writer.destroy()
-
     let mut bom_rows = Vec[BomRecord].with_capacity(entries.len())
-
     for entry in entries {
-        tar_writer.append_entry(entry) catch |err| return Err(PackErr.Archive(err))
         let digest = blake3.hash(entry.data.as_slice()).to_hex()
         bom_rows.push(BomRecord {
             path: entry.path,
@@ -44,39 +64,42 @@ pub fn create_tar_zst_bundle(
         })
     }
 
-    let raw_tar: ByteBuffer = tar_writer.finish() catch |err| return Err(PackErr.Archive(err))
-    defer raw_tar.destroy()
-
-    let compressed = zstd_compress(raw_tar.as_slice(), level: 3) catch |err| {
-        return Err(PackErr.Archive(err))
-    }
-
     let bom_csv = render_safe_bom_csv(bom_rows.as_slice()) catch |err| {
         return Err(PackErr.Config(err))
     }
+
+    let mut written_bytes: usize = 0
 
     with (fs: out_dir) {
         using let mut af = AtomicFile.create(bundle_name) catch |err| return Err(PackErr.Fs(err))
         errdefer { af.abort_if_uncommitted() catch |_| {} }
 
-        af.write_all(compressed.as_slice()) catch |err| return Err(PackErr.Fs(err))
+        let mut tar_stream = TarWriter.streaming_from(entries)
+        defer tar_stream.destroy()
+
+        let mut zstd_enc = ZstdCompressor.new(level: 3)
+        defer zstd_enc.destroy()
+
+        written_bytes = compress_stream(&mut tar_stream, &mut af, &mut zstd_enc) catch |err| {
+            return Err(PackErr.Archive(err))
+        }
         af.commit() catch |err| return Err(PackErr.Fs(err))
 
-        using let mut bom_af = AtomicFile.create(bundle_name ++ ".bom.csv") catch |err| return Err(PackErr.Fs(err))
+        using let mut bom_af = AtomicFile.create(bundle_name + ".bom.csv") catch |err| return Err(PackErr.Fs(err))
         errdefer { bom_af.abort_if_uncommitted() catch |_| {} }
         bom_af.write_all(bom_csv.as_slice()) catch |err| return Err(PackErr.Fs(err))
         bom_af.commit() catch |err| return Err(PackErr.Fs(err))
     }
 
     return Ok(BundleSummary {
-        archive_bytes: compressed.len(),
+        archive_bytes: written_bytes,
         entry_count: entries.len(),
         bom_csv: bom_csv,
     })
 }
 
 /// Safely extracts an untrusted `.zip` archive into `dest_dir` enforcing:
-/// 1. `DecompressLimits` incremental byte & expansion-ratio circuit breakers (blocks `42.zip`);
+/// 1. `DecompressLimits` incremental byte, expansion-ratio, and non-overlapping local-header checks (`42.zip`);
 /// 2. Confined relative path resolution rejecting `..`, absolute roots, and escaping symlinks.
 pub fn extract_confined_zip(
     dest_dir: Dir,
@@ -84,10 +107,10 @@ pub fn extract_confined_zip(
     cfg: PackLimitsCfg,
 ) -> Result[usize, PackErr] {
     let limits = DecompressLimits {
-        max_output_bytes: usize.from(cfg.max_output_mb) * 1.mb,
-        max_expansion_ratio: usize.from(cfg.max_expansion_ratio),
-        max_window_bytes: 8.mb,
-        max_entries: usize.from(cfg.max_entries),
+        max_output_bytes: i64.from(cfg.max_output_mb) * 1_048_576,
+        max_expansion_ratio: i64.from(cfg.max_expansion_ratio),
+        max_window_bytes: 8_388_608,
+        max_entries: i64.from(cfg.max_entries),
     }
 
     let mut reader = ZipReader.open_confined(zip_bytes, limits) catch |err| {
@@ -113,13 +136,13 @@ pub fn extract_confined_zip(
     return Ok(extracted)
 }
 
-/// Verifies a `.tar.zst` archive in memory under bounded decompression quotas.
+/// Verifies a `.tar.zst` archive (including POSIX PAX >100B UTF-8 paths) under bounded quotas.
 pub fn verify_tar_zst_archive(archive_bytes: []u8, cfg: PackLimitsCfg) -> Result[usize, PackErr] {
     let limits = DecompressLimits {
-        max_output_bytes: usize.from(cfg.max_output_mb) * 1.mb,
-        max_expansion_ratio: usize.from(cfg.max_expansion_ratio),
-        max_window_bytes: 8.mb,
-        max_entries: usize.from(cfg.max_entries),
+        max_output_bytes: i64.from(cfg.max_output_mb) * 1_048_576,
+        max_expansion_ratio: i64.from(cfg.max_expansion_ratio),
+        max_window_bytes: 8_388_608,
+        max_entries: i64.from(cfg.max_entries),
     }
 
     let tar_raw = zstd_decompress_bounded(archive_bytes, limits) catch |err| {

@@ -1,4 +1,5 @@
-//! Deterministic simulation tests for hedged tail-latency failover and TypeScript quota isolation.
+//! Deterministic simulation tests for hedged tail-latency failover, zero-copy `HostRegistry`
+//! `.d.ts` contracts, linear-time Thompson NFA regex safety, and `std.err.isolate` quota containment.
 
 package aigateway
 
@@ -91,6 +92,44 @@ test.sim "hedged routing beats a 900ms primary latency spike in ~240ms virtual t
     try expect_eq(elapsed < 300.ms, true)
 }
 
+test "HostRegistry emits .d.ts contract and linear-time Thompson NFA resists ReDoS without JIT" {
+    let redos_guard_ts = """
+    import { isEnterpriseTenant } from "kovar:gateway";
+    const EVIL_RE = /^(a+)+$/;
+
+    export function onChatRequest(input: { payload_bytes: Uint8Array; model: string; tenant_id: string }) {
+      // Cached zero-arena Thompson NFA evaluates n=28 adversarial input in microseconds without backtracking.
+      const probe = "aaaaaaaaaaaaaaaaaaaaaaaaaaaa!";
+      if (EVIL_RE.test(probe)) {
+        return { allow: false, status_code: 400, reason: "unreachable" };
+      }
+      const rewritten_model = isEnterpriseTenant(input.tenant_id) ? undefined : "gpt-5.2-mini";
+      return { allow: true, status_code: 200, rewritten_model, reason: "ok" };
+    }
+    """
+
+    let chain = try TsPolicyChain.compile_ts(
+        "redos_guard.ts",
+        redos_guard_ts,
+        quota_bytes: 512.kb,
+        enable_jit: false,
+    )
+    let dts = chain.emit_sdk_dts()
+    try expect_eq(dts.contains("declare module \"kovar:gateway\""), true)
+    try expect_eq(dts.contains("checkRemainingRpm"), true)
+
+    let req = ChatCompletionReq {
+        model: "gpt-5.2-pro",
+        messages: Vec[ChatMessage].new(),
+    }
+    let governed = try chain.evaluate_request(
+        req,
+        "{\"model\":\"gpt-5.2-pro\",\"messages\":[]}".as_bytes(),
+        "free-tier-team",
+    )
+    try expect_eq(governed.model, "gpt-5.2-mini")
+}
+
 test "std.err.isolate contains a runaway TypeScript allocation bomb within its 256 KiB scratch island" {
     let bomb_ts = """
     export function onChatRequest(_input: unknown) {
@@ -105,7 +144,7 @@ test "std.err.isolate contains a runaway TypeScript allocation bomb within its 2
         model: "gpt-5.2",
         messages: Vec[ChatMessage].new(),
     }
-    let res = chain.evaluate_request(req, "{"model":"gpt-5.2","messages":[]}", "tenant-rogue")
+    let res = chain.evaluate_request(req, "{\"model\":\"gpt-5.2\",\"messages\":[]}".as_bytes(), "tenant-rogue")
     let trapped_quota = match res {
         Err(PluginFault.QuotaExceeded) => true,
         _ => false,

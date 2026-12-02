@@ -1,11 +1,13 @@
-//! HTTP handlers combining bounded JSON decoding, explicit `db.in_tx` transactions,
-//! compiler-lowered trace spans, and `Supervisor.spawn_detached` background tasks.
+//! HTTP handlers demonstrating Kovar's Non-AOP three-layer transparent governance:
+//! 1. Ambient cross-cutting context (`with (trace: ..., AUTH_KEY: ...)`),
+//! 2. Tier-3 `@route` + `@require_role` outer `comptime` route wrappers (zero body mutation),
+//! 3. Explicit `@effects_of` `db.in_tx` transactional combinators.
 
 package admin_svc
 
 import std.collections.Vec
 import std.encoding.json
-import std.net.http.{HttpErr, HttpRequest, HttpResponse, Status}
+import std.net.http.{HttpErr, HttpRequest, HttpResponse, Method, Status}
 import std.obs.metrics.{Counter, Histogram}
 import std.sql.DbTx
 import std.task.Supervisor
@@ -20,7 +22,8 @@ pub struct AdminApp {
 }
 
 impl AdminApp {
-    /// POST /api/v1/auth/register -- First account becomes `Admin`; subsequent accounts default to `Viewer`.
+    /// First registered account becomes `Admin`; subsequent accounts default to `Viewer`.
+    @route(method: Method.Post, path: "/api/v1/auth/register")
     pub fn handle_register(self, req: HttpRequest) -> Result[HttpResponse, HttpErr] {
         with (trace: context.trace.span("admin.auth.register", method: "POST")) {
             let t0 = context.clock.monotonic_now()
@@ -42,7 +45,7 @@ impl AdminApp {
             let now_ms = context.clock.wall_now().epoch_millis()
             let user_id = Uuid.new_v7()
             let session_id = Uuid.new_v7()
-            let ua = (req.headers().get("user-agent") orelse "kovar-client/0.4").to_string()
+            let ua = req.headers().get("user-agent")?.to_string() ?? "kovar-client/0.4.2"
 
             let tx_res = self.repo.db.in_tx(|mut tx: DbTx| -> Result[AuthTokensResp, DomainErr | AuthErr | DbErr] {
                 let existing = try self.repo.count_users_tx(mut tx)
@@ -67,15 +70,10 @@ impl AdminApp {
                     created_at_ms: now_ms,
                 }
                 let issued = try self.auth.issue_token_pair(view, session_id)
+                let audit_detail = json.marshal_string((role: assigned_role))
+
                 try self.repo.create_session_tx(mut tx, session_id, user_id, issued.refresh_blake3, ua, issued.refresh_exp_ms)
-                try self.repo.append_audit_tx(
-                    mut tx,
-                    user_id,
-                    "auth.register",
-                    user_id,
-                    f"{{\"role\":\"{assigned_role.as_str()}\"}}",
-                    now_ms,
-                )
+                try self.repo.append_audit_tx(mut tx, user_id, "auth.register", user_id, audit_detail, now_ms)
 
                 return Ok(AuthTokensResp {
                     access_token: issued.access_token,
@@ -97,7 +95,7 @@ impl AdminApp {
         }
     }
 
-    /// POST /api/v1/auth/login
+    @route(method: Method.Post, path: "/api/v1/auth/login")
     pub fn handle_login(self, req: HttpRequest) -> Result[HttpResponse, HttpErr] {
         with (trace: context.trace.span("admin.auth.login", method: "POST")) {
             let input = req.decode_json[LoginReq](max_bytes: 16.kb) catch |err| {
@@ -105,11 +103,11 @@ impl AdminApp {
             }
 
             let row_opt = self.repo.find_by_account(input.account) catch |_| return Err(HttpErr.ServiceUnavailable)
-            let row = row_opt orelse {
+            let Some(row) = row_opt else {
                 return Ok(HttpResponse.json_err(Status.Unauthorized, "invalid account or password"))
             }
 
-            // `input.password` is SecretBytes; even if logged accidentally it prints "[REDACTED]".
+            // `input.password` is SecretBytes; even if logged accidentally it renders "[REDACTED]".
             if !self.auth.verify_password(input.password, row.password_hash) {
                 return Ok(HttpResponse.json_err(Status.Unauthorized, "invalid account or password"))
             }
@@ -120,7 +118,7 @@ impl AdminApp {
             }
 
             let session_id = Uuid.new_v7()
-            let ua = (req.headers().get("user-agent") orelse "kovar-client/0.4").to_string()
+            let ua = req.headers().get("user-agent")?.to_string() ?? "kovar-client/0.4.2"
             let issued = self.auth.issue_token_pair(user_view, session_id) catch |_| return Err(HttpErr.Internal)
 
             self.repo.db.in_tx(|mut tx: DbTx| -> Result[void, DbErr] {
@@ -149,7 +147,8 @@ impl AdminApp {
         }
     }
 
-    /// POST /api/v1/auth/refresh -- Single-use refresh token rotation preventing replay attacks.
+    /// Single-use refresh token rotation preventing replay attacks.
+    @route(method: Method.Post, path: "/api/v1/auth/refresh")
     pub fn handle_refresh(self, req: HttpRequest) -> Result[HttpResponse, HttpErr] {
         let input = req.decode_json[RefreshReq](max_bytes: 8.kb) catch |err| {
             return Ok(HttpResponse.json_err(Status.BadRequest, err.to_str()))
@@ -157,12 +156,14 @@ impl AdminApp {
 
         let now_ms = context.clock.wall_now().epoch_millis()
         let token_hash = self.auth.hash_refresh_token(input.refresh_token)
-        let ua = (req.headers().get("user-agent") orelse "kovar-client/0.4").to_string()
+        let ua = req.headers().get("user-agent")?.to_string() ?? "kovar-client/0.4.2"
 
         let rotated = self.repo.db.in_tx(|mut tx: DbTx| -> Result[AuthTokensResp, DbErr | DomainErr | AuthErr] {
             let uid = try self.repo.consume_refresh_token_tx(mut tx, token_hash, now_ms)
             let row_opt = try self.repo.find_by_id(uid)
-            let row = row_opt orelse return Err(DomainErr.UserNotFound)
+            let Some(row) = row_opt else {
+                return Err(DomainErr.UserNotFound)
+            }
             let view = try row.to_view()
             if view.disabled {
                 return Err(DomainErr.AccountDisabled)
@@ -189,20 +190,24 @@ impl AdminApp {
         }
     }
 
-    /// GET /api/v1/me -- Reads typed `AuthPrincipal` from `AUTH_KEY` scoped slot.
+    @route(method: Method.Get, path: "/api/v1/me")
+    @require_role(min: Role.Viewer)
     pub fn handle_me(self, _req: HttpRequest) -> Result[HttpResponse, HttpErr] {
-        let principal = context.get(AUTH_KEY) orelse {
+        let Some(principal) = context.get(AUTH_KEY) else {
             return Ok(HttpResponse.json_err(Status.Unauthorized, "unauthenticated"))
         }
         let row_opt = self.repo.find_by_id(principal.user_id) catch |_| return Err(HttpErr.ServiceUnavailable)
-        let row = row_opt orelse return Ok(HttpResponse.json_err(Status.NotFound, "user not found"))
+        let Some(row) = row_opt else {
+            return Ok(HttpResponse.json_err(Status.NotFound, "user not found"))
+        }
         let view = row.to_view() catch |_| return Err(HttpErr.Internal)
         return Ok(HttpResponse.json(Status.Ok, view))
     }
 
-    /// POST /api/v1/auth/logout
+    @route(method: Method.Post, path: "/api/v1/auth/logout")
+    @require_role(min: Role.Viewer)
     pub fn handle_logout(self, _req: HttpRequest) -> Result[HttpResponse, HttpErr] {
-        let principal = context.get(AUTH_KEY) orelse {
+        let Some(principal) = context.get(AUTH_KEY) else {
             return Ok(HttpResponse.json_err(Status.Unauthorized, "unauthenticated"))
         }
         let now_ms = context.clock.wall_now().epoch_millis()
@@ -210,10 +215,11 @@ impl AdminApp {
         return Ok(HttpResponse.no_content())
     }
 
-    /// GET /api/v1/admin/users
+    @route(method: Method.Get, path: "/api/v1/admin/users")
+    @require_role(min: Role.Admin)
     pub fn handle_list_users(self, req: HttpRequest) -> Result[HttpResponse, HttpErr] {
-        let limit = req.query_u32("limit") orelse 20
-        let offset = req.query_u32("offset") orelse 0
+        let limit = req.query_u32("limit") ?? 20
+        let offset = req.query_u32("offset") ?? 0
 
         let rows = self.repo.list_users(limit, offset) catch |_| return Err(HttpErr.ServiceUnavailable)
         let mut out = Vec[UserView].new()
@@ -224,12 +230,14 @@ impl AdminApp {
         return Ok(HttpResponse.json(Status.Ok, out))
     }
 
-    /// PATCH /api/v1/admin/users/{id} -- Updates role or disabled flag and appends audit record atomically.
+    /// Updates role or disabled flag and appends an audit record atomically.
+    @route(method: Method.Patch, path: "/api/v1/admin/users/{id}")
+    @require_role(min: Role.Admin)
     pub fn handle_patch_user(self, req: HttpRequest) -> Result[HttpResponse, HttpErr] {
-        let actor = context.get(AUTH_KEY) orelse {
+        let Some(actor) = context.get(AUTH_KEY) else {
             return Ok(HttpResponse.json_err(Status.Unauthorized, "unauthenticated"))
         }
-        let id_param = req.path_param("id") orelse {
+        let Some(id_param) = req.path_param("id") else {
             return Ok(HttpResponse.json_err(Status.BadRequest, "missing path param id"))
         }
         let target_id = Uuid.parse(id_param.to_string()) catch |_| {
@@ -241,7 +249,9 @@ impl AdminApp {
         }
 
         let current_opt = self.repo.find_by_id(target_id) catch |_| return Err(HttpErr.ServiceUnavailable)
-        let current_row = current_opt orelse return Ok(HttpResponse.json_err(Status.NotFound, "target user not found"))
+        let Some(current_row) = current_opt else {
+            return Ok(HttpResponse.json_err(Status.NotFound, "target user not found"))
+        }
         let current = current_row.to_view() catch |_| return Err(HttpErr.Internal)
 
         let next_role = match patch_req.role {

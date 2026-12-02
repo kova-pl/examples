@@ -1,18 +1,24 @@
-//! Zero-build TypeScript 7.0 / ES2026 policy plugin host (`x.script.ts`).
+//! Polyglot TypeScript 7.0 / ES2026 policy plugin host (`x.script` + `x.script.ts`).
 //!
-//! Compiles tenant guardrails once into an immutable `FrozenIsland[ScriptModule]` and executes
-//! per-request hooks inside a 2 MiB `ArenaIsland` wrapped by `std.err.isolate`, guaranteeing
-//! zero ambient I/O (`fetch`/`process`/`require` absent) and clean recovery on memory or fuel traps.
+//! Demonstrates KOV-203 & KOV-254 capabilities:
+//! 1. Write-once `HostRegistry` (`"kovar:gateway"`) binding typed Kovar functions, brand-safe
+//!    native classes, and dual-mode async host probes (`ASYNC_MODE_PROMISE` for TS `await` vs
+//!    `ASYNC_MODE_AUTO_AWAIT` stack-suspending colorless rule DSLs), plus `emit_dts()` export.
+//! 2. Zero-copy `call_with_scoped_bytes` exposing `HttpMgr` request bytes as a read-only
+//!    `Uint8Array` and unconditionally detaching the `ArrayBuffer` on scope exit (`0` UAF).
+//! 3. Dual-gated W^X micro-JIT (`SandboxLimits` / `SandboxLimits.without_jit()` / `-Djit=false`)
+//!    and linear-time cached Thompson NFA regex evaluation inside `std.err.isolate`.
 
 package aigateway
 
-import std.collections.Vec
 import std.err.{TrapKind, isolate}
 import std.mem.{ArenaIsland, FrozenIsland}
-import x.script.{HostCallCtx, SandboxLimits, ScriptErrKind, ScriptError, ScriptModule, ScriptValue}
+import x.script.{
+    HostRegistry, SandboxLimits, ScriptError, ScriptModule, call_with_scoped_bytes,
+}
 import x.script.ts.{TsRuntime, compile_frozen_ts}
 
-@derive(Json)
+@derive(Eq, Debug, Json)
 pub struct PolicyDecision {
     pub allow: bool,
     pub status_code: u16 = 200,
@@ -26,54 +32,110 @@ pub enum PluginFault {
     RuntimeAborted(String),
 }
 
-/// Explicit capability-scoped host callback exposed to TypeScript policy modules.
-fn host_is_enterprise_tenant(ctx: HostCallCtx, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
-    if args.is_empty() || !args[0].is_string() {
-        return Err(ScriptError.runtime(ScriptErrKind.HostError, "TypeError", "tenant string expected"))
-    }
-    let tenant = ctx.realm.atoms.resolve(args[0].atom_id())
-    return Ok(ScriptValue.from_bool(tenant.starts_with("ent-")))
+/// Brand-safe native token quota tracker exposed to scripts via `(class_id, TaggedSlotMap)` handles.
+pub struct TenantQuotaProbe {
+    pub tenant_id: String,
+    pub remaining_rpm: i64,
+}
+
+/// Builds the write-once `HostRegistry` shared across TypeScript (`Promise`) and colorless rule runtimes (`Auto-Await`).
+pub fn build_gateway_host_registry() -> HostRegistry {
+    let reg = HostRegistry.create()
+    let gw_mod = reg.define_module("kovar:gateway")
+
+    gw_mod.bind_fn1("isEnterpriseTenant", |tenant: String| -> Result[bool, ScriptError] {
+        return Ok(tenant.starts_with("ent-"))
+    })
+
+    // Dual-mode async host probe: executes on an isolated worker fiber with zero `Realm` access.
+    // Surfaces as `Promise<number>` in TypeScript and auto-suspends synchronous frames in rule DSLs.
+    gw_mod.bind_async_fn2("checkRemainingRpm", |tenant: String, cost: i64| -> Result[i64, ScriptError] {
+        let base_quota: i64 = if tenant.starts_with("ent-") { 10_000 } else { 600 }
+        return Ok(base_quota - cost)
+    })
+
+    let quota_cls = reg.define_class[TenantQuotaProbe]("TenantQuotaProbe", export_global: false, on_close: None)
+    quota_cls.bind_ctor2(|tenant: String, rpm: i64| -> Result[TenantQuotaProbe, ScriptError] {
+        return Ok(TenantQuotaProbe { tenant_id: tenant, remaining_rpm: rpm })
+    })
+    quota_cls.bind_getter("remainingRpm", |probe: TenantQuotaProbe| -> Result[i64, ScriptError] {
+        return Ok(probe.remaining_rpm)
+    })
+    gw_mod.export_class(quota_cls)
+
+    return reg
 }
 
 pub struct TsPolicyChain {
     frozen_module: FrozenIsland[ScriptModule],
+    registry: HostRegistry,
     limits: SandboxLimits,
     per_eval_arena_bytes: usize,
 }
 
 impl TsPolicyChain {
     /// Parses, type-strips, and compiles TypeScript 7.0 source into an O(1)-frozen bytecode island.
-    pub fn compile_ts(filename: String, ts_source: String, quota_bytes: usize) -> Result[TsPolicyChain, ScriptError] {
+    pub fn compile_ts(
+        filename: String,
+        ts_source: String,
+        quota_bytes: usize,
+        enable_jit: bool = true,
+    ) -> Result[TsPolicyChain, ScriptError] {
         let frozen_mod = try compile_frozen_ts(filename, ts_source)
-        return Ok(TsPolicyChain {
-            frozen_module: frozen_mod,
-            limits: SandboxLimits {
+        let base_limits = if enable_jit {
+            SandboxLimits {
                 fuel: 50_000,
                 max_call_depth: 32,
                 max_objects: 4096,
-            },
+                enable_jit: true,
+                jit_threshold: 8,
+            }
+        } else {
+            SandboxLimits.without_jit(fuel: 50_000, max_call_depth: 32, max_objects: 4096)
+        }
+
+        return Ok(TsPolicyChain {
+            frozen_module: frozen_mod,
+            registry: build_gateway_host_registry(),
+            limits: base_limits,
             per_eval_arena_bytes: quota_bytes,
         })
     }
 
-    /// Evaluates `onChatRequest` inside an isolated scratch island.
-    /// Even if a tenant script triggers an allocation bomb, `isolate` catches `TrapKind.QuotaExceeded`
-    /// and discards the scratch island in O(1) with zero dirty state in the gateway process.
+    /// Emits the exact TypeScript `.d.ts` declaration contract synthesized at compile time from `HostRegistry`.
+    @pure
+    pub fn emit_sdk_dts(self) -> String {
+        return self.registry.emit_dts()
+    }
+
+    /// Evaluates `onChatRequest` inside an isolated scratch island over a zero-copy `Uint8Array` view.
+    ///
+    /// @invariant(
+    ///     refs=[TsPolicyChain, SandboxLimits],
+    ///     verified_by=[test "std.err.isolate contains a runaway TypeScript allocation bomb within its 256 KiB scratch island"]
+    /// ) `call_with_scoped_bytes` detaches its backing `ArrayBuffer` via `defer` before returning, preventing script closures from Retaining pointers into `HttpMgr` request memory; `isolate` discards the scratch island in O(1) on `TrapKind.QuotaExceeded`.
     pub fn evaluate_request(
         self,
         mut req: ChatCompletionReq,
-        raw_req_json: String,
+        raw_req_bytes: []u8,
         tenant_id: String,
     ) -> Result[ChatCompletionReq, PluginFault] {
         let isolated = isolate(|| -> Result[PolicyDecision, ScriptError] {
             using let mut scratch = ArenaIsland[u8].create(budget: self.per_eval_arena_bytes, root: 0)
             return scratch.with_mut(|_: ref mut u8| -> Result[PolicyDecision, ScriptError] {
                 let mut rt = TsRuntime.from_frozen(&self.frozen_module, self.limits)
-                rt.register_host_fn("hostIsEnterpriseTenant", host_is_enterprise_tenant)
+                try self.registry.install_into(rt.realm())
 
-                let decision = try rt.call_json[PolicyDecision](
-                    "onChatRequest",
-                    (request_json: raw_req_json, tenant_id: tenant_id),
+                let decision = try call_with_scoped_bytes(
+                    rt.realm(),
+                    raw_req_bytes,
+                    read_only: true,
+                    |scoped_payload| -> Result[PolicyDecision, ScriptError] {
+                        return rt.call_json[PolicyDecision](
+                            "onChatRequest",
+                            (payload_bytes: scoped_payload, model: req.model, tenant_id: tenant_id),
+                        )
+                    },
                 )
                 return Ok(scratch.evacuate(decision))
             })

@@ -1,15 +1,25 @@
-//! Pure `.env` snapshot loading (`std.dotenv`), `x.toml` manifest decoding, and safe CSV BOM export.
+//! Safe untrusted configuration suite (`std.dotenv`, `x.toml`, `x.yaml`, and `std.csv`).
+//!
+//! Demonstrates KOV-75 defense-in-depth invariants:
+//! 1. `std.dotenv`: Pure immutable `EnvSnapshot` without `setenv()`, blocking `$(...)` / backticks.
+//! 2. `x.toml`: Pure TOML v1.0.0 decoding with native `std.time.civil.OffsetDateTime` binding.
+//! 3. `x.yaml`: Permanently forbids `!tag` / `!!python/object` arbitrary constructors and enforces
+//!    4-dimensional hard quotas against Billion Laughs alias amplification, emitting `SourceDiag`.
+//! 4. `std.csv`: Spreadsheet formula-injection neutralization (`=`, `+`, `-`, `@`, `\t`, `\r`).
 
 package safepack
 
 import std.bytes.Bytes
 import std.collections.Vec
 import std.csv.{CsvWriteOptions, csv_encode_rows}
+import std.diag.SourceDiag
 import std.dotenv.{DotenvDoc, DotenvError, parse_dotenv}
 import std.os.EnvSnapshot
+import std.time.civil.OffsetDateTime
 import x.toml
+import x.yaml.{YamlError, YamlParseOptions, yaml_decode_with_options, yaml_to_source_diag}
 
-@derive(Json, SerializeShape, DeserializeShape)
+@derive(Eq, Debug, Json, SerializeShape, DeserializeShape)
 pub struct PackLimitsCfg {
     pub max_output_mb: u32 = 64,
     pub max_expansion_ratio: u32 = 100,
@@ -20,7 +30,15 @@ pub struct PackLimitsCfg {
 pub struct ReleaseManifest {
     pub package_name: String,
     pub version: String,
+    pub released_at: Option[OffsetDateTime] = None,
     pub include_globs: Vec[String],
+    pub limits: PackLimitsCfg = PackLimitsCfg {},
+}
+
+@derive(Eq, Debug, Json, SerializeShape, DeserializeShape)
+pub struct PackPolicyYaml {
+    pub profile: String,
+    pub allow_symlinks: bool = false,
     pub limits: PackLimitsCfg = PackLimitsCfg {},
 }
 
@@ -34,11 +52,16 @@ pub struct BomRecord {
 pub enum ConfigErr {
     Dotenv(DotenvError),
     Toml(String),
+    Yaml(YamlError, SourceDiag),
     Csv(String),
 }
 
 /// Parses `.env` text purely into an immutable `EnvSnapshot` without calling `setenv()`.
-/// Subshell expansion syntax (`$(...)` or unescaped backticks) fails deterministically.
+///
+/// @invariant(
+///     refs=[DotenvDoc, EnvSnapshot],
+///     verified_by=[test "std.dotenv rejects subshell expansion syntax without mutating process environment"]
+/// ) Subshell syntax (`$(...)` or unescaped backticks) fails deterministically with `CommandSubstitutionForbidden`.
 @pure
 pub fn load_hermetic_env(raw_dotenv: String) -> Result[EnvSnapshot, ConfigErr] {
     let doc: DotenvDoc = parse_dotenv(raw_dotenv) catch |err| {
@@ -53,6 +76,28 @@ pub fn load_hermetic_env(raw_dotenv: String) -> Result[EnvSnapshot, ConfigErr] {
 pub fn decode_release_manifest(raw_toml: String) -> Result[ReleaseManifest, ConfigErr] {
     return toml.decode[ReleaseManifest](raw_toml) catch |err| {
         return Err(ConfigErr.Toml(err.message()))
+    }
+}
+
+/// Decodes untrusted YAML 1.2 Core Schema policy files under strict anti-amplification quotas.
+///
+/// @invariant(
+///     refs=[YamlParseOptions, PackPolicyYaml],
+///     verified_by=[test "x.yaml blocks arbitrary !tag constructors and Billion Laughs alias bombs"]
+/// ) Any `!tag` / `!!python/object` triggers `YamlErrKind.ForbiddenTag`; recursive `*alias` expansion halts at `max_alias_expansions`.
+@pure
+pub fn decode_confined_policy_yaml(raw_yaml: String, file_id: i64 = 0) -> Result[PackPolicyYaml, ConfigErr] {
+    let opts = YamlParseOptions {
+        max_input_bytes: 262_144,
+        max_depth: 24,
+        max_anchors: 32,
+        max_alias_expansions: 64,
+        max_expanded_bytes: 524_288,
+        allow_merge_keys: true,
+    }
+    return yaml_decode_with_options[PackPolicyYaml](raw_yaml, opts) catch |err: YamlError| {
+        let diag = yaml_to_source_diag(err, file_id)
+        return Err(ConfigErr.Yaml(err, diag))
     }
 }
 

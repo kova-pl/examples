@@ -23,14 +23,14 @@ pub struct ChatCompletionReq {
     pub max_tokens: Option[u32] = None,
 }
 
-@derive(Json)
+@derive(Eq, Debug, Json)
 pub struct UsageStats {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
     pub total_tokens: u32,
 }
 
-@derive(Json)
+@derive(Eq, Debug, Json)
 pub struct ChatChoice {
     pub index: u32,
     pub message: ChatMessage,
@@ -38,7 +38,7 @@ pub struct ChatChoice {
 }
 
 /// Pure-value DTO stored in `std.cache.Cache` (0%-RC 24B German `String` + island-managed `Vec`).
-@derive(Json)
+@derive(Eq, Debug, Json)
 pub struct ChatCompletionResp {
     pub id: String,
     pub model: String,
@@ -56,7 +56,8 @@ pub struct UpstreamProvider {
 }
 
 /// Extracts `model` and `stream` flags from 256 KiB chat bodies in a single `@no_alloc` pass.
-@view @derive(JsonProject)
+@view
+@derive(JsonProject)
 pub struct ChatRouteHintView {
     @json_field(path: "model")
     pub model: []u8,
@@ -65,7 +66,9 @@ pub struct ChatRouteHintView {
     pub stream: Option[bool] = None,
 }
 
-@pure @no_alloc @no_suspend
+@pure
+@no_alloc
+@no_suspend
 @borrow(body)
 pub fn inspect_chat_route_hint(body: []u8) -> Result[ChatRouteHintView, JsonDecodeErr] {
     return project_slice[ChatRouteHintView](body)
@@ -79,7 +82,9 @@ pub struct SseLineView {
     pub is_done: bool,
 }
 
-@pure @no_alloc @no_suspend
+@pure
+@no_alloc
+@no_suspend
 @borrow(raw_line)
 pub fn parse_sse_data_line(raw_line: []u8) -> Option[SseLineView] {
     let trimmed = raw_line.trim_ascii()

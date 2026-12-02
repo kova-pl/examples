@@ -1,19 +1,28 @@
-//! Explicit unidirectional UI state, `SelectorHandle` O(1) row selection, and `@sensitive` policy.
+//! Explicit unidirectional `x.ui` state, `SelectorHandle` O(1) row selection, CJK IME-safe
+//! `ComboboxEngine`, non-preemptive `ToastQueue`, closed-form `CompositeMotion`, and `@sensitive` policy.
 //!
-//! Demonstrates RFC-0003, RFC-0004, RFC-0006, and RFC-0010:
-//! 1. Key-narrowed `SelectorHandle`: moving selection in a 10,000-row table updates at most 2 leaf
+//! Demonstrates RFC-0003, RFC-0004, RFC-0010, KOV-177, and KOV-178:
+//! 1. Key-narrowed `SelectorHandle`: moving selection in a 10,000-row table marks at most 2 leaf
 //!    paint slots (`DIRTY_PAINT`) with zero O(N) row evaluation and zero layout reflow.
-//! 2. `@sensitive` dual-blind privacy: `SecretString` fields enforce `AgentPolicy.Redacted` in
-//!    `snapshot`/`query` outputs so external AI agents never observe raw credentials.
-//! 3. Causal `ChangeSource` provenance (`Human` vs `Agent`) enabling surgical `undo_source(.Agent)`.
+//! 2. CJK IME composition safety (`DualFocusChannel` + `ComboboxEngine`): active `composing: true`
+//!    preedit blocks `ChangeSource.Agent` programmatic writes and `Escape` dismissal.
+//! 3. Closed-form analytic `CompositeMotion` on `DIRTY_COMPOSITE`: frame-rate independent (`160x1ms == 10x16ms`)
+//!    with `0` relayout nodes, `0` repainted layers, `0` heap allocations, and `ReducedMotion.SnapImmediate`.
+//! 4. `@sensitive` dual-blind privacy + causal `UndoSource.Agent` surgical rollback.
 
 package ops_ui
 
 import std.collections.Vec
 import std.config.SecretString
-import std.ui.{
-    AgentPolicy, ChangeMeta, ChangeSource, History, ReactiveGraph, SelectorHandle, SignalHandle, UiClock, UiKey,
-}
+import x.ui.{AgentPolicy, ListItems, ReactiveGraph, UiKey}
+import x.ui.behaviors.combobox.{ComboboxEngine}
+import x.ui.behaviors.focus.{DualFocusChannel, HumanFocus}
+import x.ui.behaviors.toast.{ToastQueue, ToastSeverity, ToastSpec}
+import x.ui.clock.{SeekableClock}
+import x.ui.controller.{ChangeMeta, ChangeSource}
+import x.ui.history.{History, UndoSource}
+import x.ui.motion.spring.{CompositeMotion, CompositePose, ReducedMotion, SpringSpec}
+import x.ui.rx.{SelectorHandle, SignalHandle}
 
 @derive(Eq, Debug, Json)
 pub enum RouteStatus {
@@ -22,6 +31,7 @@ pub enum RouteStatus {
     Degraded,
 }
 
+@derive(Eq, Debug)
 pub struct UpstreamRow {
     pub key: UiKey,
     pub provider_id: String,
@@ -33,11 +43,14 @@ pub struct UpstreamRow {
 
 pub struct ConsoleModel {
     pub graph: ReactiveGraph,
-    pub clock: UiClock,
+    pub clock: SeekableClock,
+    pub focus: DualFocusChannel,
+    pub filter_combo: ComboboxEngine[UpstreamRow, String],
+    pub toasts: ToastQueue[String],
+    pub inspector_motion: CompositeMotion,
     pub history: History[Vec[UpstreamRow]],
     pub selected_row: SignalHandle[Option[UiKey]],
     pub row_selector: SelectorHandle,
-    pub filter_query: SignalHandle[String],
     /// `@sensitive` statically binds this field to `AgentPolicy.Redacted` in `AgentSchema`.
     @sensitive
     pub admin_api_token: SecretString,
@@ -49,22 +62,40 @@ impl ConsoleModel {
         let mut graph = ReactiveGraph.new()
         let selected = graph.create_signal[Option[UiKey]](None)
         let selector = graph.create_selector(selected)
-        let filter = graph.create_signal[String]("")
+
+        let combo_items = ListItems[UpstreamRow].from_slice(initial_rows.as_slice())
+        let filter_combo = ComboboxEngine[UpstreamRow, String].create(
+            combo_items,
+            |r| r.provider_id,
+            |r| r.provider_id + " (" + r.region + ")",
+            |r| r.status != RouteStatus.Degraded,
+        )
+
+        let inspector_motion = CompositeMotion.create(
+            CompositePose { translate_x: 320.0, translate_y: 0.0, scale_x: 0.96, scale_y: 0.96, opacity: 0.0 },
+            SpringSpec.snappy(),
+            SpringSpec.critically_damped(280.0, 1.0),
+        )
 
         return ConsoleModel {
             graph: graph,
-            clock: UiClock.new(),
+            clock: SeekableClock.create(0),
+            focus: DualFocusChannel.create(),
+            filter_combo: filter_combo,
+            toasts: ToastQueue[String].create(max_visible: 3, max_queued: 16),
+            inspector_motion: inspector_motion,
             history: History[Vec[UpstreamRow]].new(max_entries: 64),
             selected_row: selected,
             row_selector: selector,
-            filter_query: filter,
             admin_api_token: token,
             rows: initial_rows,
         }
     }
 
     /// Pure synchronous validator required by `W1222` (`ui-non-void-handler` zero-blocking rule).
-    @pure @no_alloc @no_suspend
+    @pure
+    @no_alloc
+    @no_suspend
     pub fn validate_weight(weight: u32) -> Result[void, String] {
         if weight > 100 {
             return Err("traffic_weight must be between 0 and 100")
@@ -72,13 +103,37 @@ impl ConsoleModel {
         return Ok(void)
     }
 
-    /// Selects a row without stealing `HumanFocus` when invoked from `ChangeSource.Agent`.
+    /// Updates the combobox filter query while respecting active CJK IME preedit composition.
+    ///
+    /// @invariant(
+    ///     refs=[ComboboxEngine, DualFocusChannel, HumanFocus],
+    ///     verified_by=[test "CJK IME composition blocks Agent filter clobbering and closed-form spring runs on DIRTY_COMPOSITE"]
+    /// ) Returns `false` without mutating query text if `focus.human().composing` is active and `meta.source` is `Agent`.
+    @no_suspend
+    pub fn set_filter_query(mut self, query: String, meta: ChangeMeta) -> bool {
+        return self.filter_combo.set_query(query, meta, self.focus)
+    }
+
+    /// Selects a row and slides open the inspector drawer on `DIRTY_COMPOSITE` without stealing `HumanFocus`.
     @no_suspend
     pub fn select_provider(mut self, key: UiKey, meta: ChangeMeta) -> void {
         self.graph.set_signal_with_source(self.selected_row, Some(key), meta.source)
+        self.inspector_motion.retarget(CompositePose {
+            translate_x: 0.0,
+            translate_y: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            opacity: 1.0,
+        })
     }
 
-    /// Mutates traffic weight while recording causal provenance (`Human` vs `Agent`) for selective undo.
+    @no_suspend
+    pub fn apply_reduced_motion(mut self, policy: ReducedMotion) -> void {
+        self.inspector_motion.set_reduced_motion(policy)
+    }
+
+    /// Mutates traffic weight, records causal provenance (`Human` vs `Agent`), and enqueues a
+    /// non-preemptive deduplicated toast notification when triggered by an Agent.
     pub fn set_traffic_weight(
         mut self,
         target_key: UiKey,
@@ -92,6 +147,18 @@ impl ConsoleModel {
             if row.key == target_key {
                 row.traffic_weight = new_weight
                 row.status = if new_weight == 0 { RouteStatus.Draining } else { RouteStatus.Healthy }
+
+                if meta.source.is_agent() {
+                    self.toasts.enqueue(
+                        self.clock,
+                        ToastSpec {
+                            dedupe_key: "agent-weight-" + row.provider_id,
+                            severity: ToastSeverity.Info,
+                            duration_ms: 4000,
+                            payload: "Agent updated " + row.provider_id,
+                        },
+                    )
+                }
                 return Ok(void)
             }
         }
@@ -100,7 +167,7 @@ impl ConsoleModel {
 
     /// Reverts only mutations initiated by an external AI agent while preserving human edits.
     pub fn undo_last_agent_action(mut self) -> bool {
-        if let Some(restored) = self.history.undo_source(ChangeSource.Agent) {
+        if let Some(restored) = self.history.undo_source(UndoSource.Agent) {
             self.rows = restored
             return true
         }

@@ -1,41 +1,93 @@
-//! Zero-screenshot symbolic `AgentBridge` verification with `SimWindow` and seekable `UiClock`.
+//! Zero-screenshot symbolic `AgentBridge` verification with `SimWindow`, CJK IME focus protection,
+//! and closed-form `SpringValue` / `DIRTY_COMPOSITE` invariants over `SeekableClock`.
 
 package ops_ui
 
 import std.config.SecretString
+import std.math.abs_f64
 import std.testing.{expect_eq}
-import std.ui.{ChangeMeta, ChangeSource, SimWindow, UiKey}
+import x.ui.{SimWindow, UiKey}
+import x.ui.behaviors.focus.HumanFocus
+import x.ui.controller.{ChangeMeta, ChangeReason, ChangeSource}
+import x.ui.motion.spring.{ReducedMotion, SpringSpec, SpringValue}
+import x.ui.rx.DIRTY_COMPOSITE
 
 test "AgentBridge snapshot redacts @sensitive fields and undo_source(.Agent) preserves human edits" {
     let mut model = ConsoleModel.create(sample_fleet(), SecretString.from_str("vk-top-secret-999"))
     using let mut sim_win = SimWindow.mount(render_console_view(&model))
 
-    // 1. Human operator focuses search input and updates primary provider weight to 80%.
+    // 1. Human operator focuses table and updates primary provider weight to 80%.
     sim_win.focus_human("upstream-table")
     let sg_key = UiKey.from_str("prov-openai-sg")
-    let _us_key = UiKey.from_str("prov-anthropic-us")
+    let human_meta = ChangeMeta { source: ChangeSource.Keyboard, reason: ChangeReason.InputChange }
+    let agent_meta = ChangeMeta { source: ChangeSource.Agent { turn_id: 7 }, reason: ChangeReason.Imperative }
 
-    try model.set_traffic_weight(sg_key, 80, ChangeMeta { source: ChangeSource.Human })
+    try model.set_traffic_weight(sg_key, 80, human_meta)
 
     // 2. External AI agent calls `snapshot`: `@sensitive` token must be redacted and human focus preserved.
     let bridge = bind_agent_bridge(&mut model)
-    let snap_json = bridge.snapshot_json()
+    let snap_json = bridge.snapshot()
     try expect_eq(snap_json.contains("vk-top-secret-999"), false)
     try expect_eq(snap_json.contains("[REDACTED]"), true)
 
-    // 3. Agent drains `prov-anthropic-us` via symbolic `act` without stealing human IME focus.
-    try bridge.act_json(
+    // 3. Agent drains `prov-anthropic-us` via symbolic `act` without stealing human focus, enqueuing 1 toast.
+    try bridge.act_with_meta(
         "set_traffic_weight",
-        "{"key":"prov-anthropic-us","weight":0}",
-        ChangeMeta { source: ChangeSource.Agent },
+        "{\"key\":\"prov-anthropic-us\",\"weight\":0}",
+        agent_meta,
     )
     model.clock.settle()
     try expect_eq(sim_win.human_focused_id(), Some("upstream-table"))
+    try expect_eq(model.toasts.visible_count(), 1)
     try expect_eq(model.rows[1].traffic_weight, 0)
     try expect_eq(model.rows[1].status, RouteStatus.Draining)
 
-    // 4. Surgical `undo_source(.Agent)` reverts only the Agent's drain while keeping the Human's 80% edit!
+    // 4. Surgical `undo_source(.Agent)` reverts only the Agent's drain while keeping the Human's 80% edit.
     try expect_eq(model.undo_last_agent_action(), true)
     try expect_eq(model.rows[1].traffic_weight, 30)
     try expect_eq(model.rows[0].traffic_weight, 80)
+}
+
+test "CJK IME composition blocks Agent filter clobbering and closed-form spring runs on DIRTY_COMPOSITE" {
+    let mut model = ConsoleModel.create(sample_fleet(), SecretString.from_str("vk-secret"))
+    using let mut sim_win = SimWindow.mount(render_console_view(&model))
+
+    let human_meta = ChangeMeta { source: ChangeSource.Keyboard, reason: ChangeReason.InputChange }
+    let agent_meta = ChangeMeta { source: ChangeSource.Agent { turn_id: 9 }, reason: ChangeReason.Imperative }
+
+    // 1. Human starts CJK Pinyin composition inside the combobox; Agent attempt to overwrite query is blocked.
+    model.focus.observe_human(HumanFocus { target: Some(1), composing: true })
+    try expect_eq(model.set_filter_query("anthropic", agent_meta), false)
+
+    // Once IME composition commits (`composing: false`), human query filters cleanly.
+    model.focus.observe_human(HumanFocus { target: Some(1), composing: false })
+    try expect_eq(model.set_filter_query("openai", human_meta), true)
+
+    // 2. Closed-form analytic spring guarantees `160 x 1ms == 10 x 16ms` framerate independence.
+    let fine = SpringValue.create(0.0, SpringSpec.snappy())
+    defer fine.destroy_unscheduled()
+    let coarse = SpringValue.create(0.0, SpringSpec.snappy())
+    defer coarse.destroy_unscheduled()
+    fine.set_target(320.0)
+    coarse.set_target(320.0)
+
+    for _ in 0..160 {
+        let _ = fine.step_ms(1)
+    }
+    for _ in 0..10 {
+        let _ = coarse.step_ms(16)
+    }
+    try expect_eq(abs_f64(fine.value() - coarse.value()) < 0.00001, true)
+
+    // 3. Selecting a provider animates the drawer strictly via `DIRTY_COMPOSITE` (`0` relayout, `0` alloc).
+    model.select_provider(UiKey.from_str("prov-openai-sg"), human_meta)
+    let frame_stats = sim_win.advance_frames(model.clock, frames: 30, dt_ms: 16)
+    try expect_eq(frame_stats.max_dirty_phase, DIRTY_COMPOSITE)
+    try expect_eq(frame_stats.relayout_nodes, 0)
+    try expect_eq(frame_stats.repaint_layers, 0)
+    try expect_eq(frame_stats.heap_allocs, 0)
+
+    // 4. Enabling `ReducedMotion.SnapImmediate` mid-flight converges immediately with zero velocity.
+    model.apply_reduced_motion(ReducedMotion.SnapImmediate)
+    try expect_eq(model.inspector_motion.is_at_rest(), true)
 }

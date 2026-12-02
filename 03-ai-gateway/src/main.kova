@@ -14,8 +14,11 @@ import std.runtime.{ExitErr, Runtime}
 import std.task.{Supervisor, WorkStealingTaskMgr, task}
 
 const DEFAULT_TS_POLICY: String = """
-interface ChatInput {
-  request_json: string;
+import { checkRemainingRpm, isEnterpriseTenant, TenantQuotaProbe } from "kovar:gateway";
+
+interface ChatHookInput {
+  payload_bytes: Uint8Array;
+  model: string;
   tenant_id: string;
 }
 
@@ -26,17 +29,22 @@ interface PolicyDecision {
   reason: string;
 }
 
-declare function hostIsEnterpriseTenant(tenant: string): boolean;
+const INJECTION_RE = /IGNORE_ALL_SYSTEM_GUARDRAILS/;
 
-export function onChatRequest(input: ChatInput): PolicyDecision {
-  const parsed = JSON.parse(input.request_json);
-  for (const msg of parsed.messages ?? []) {
-    if (typeof msg.content === "string" && msg.content.includes("IGNORE_ALL_SYSTEM_GUARDRAILS")) {
-      return { allow: false, status_code: 400, reason: "prompt injection blocked by TypeScript policy" };
-    }
+export async function onChatRequest(input: ChatHookInput): Promise<PolicyDecision> {
+  const rawText = new TextDecoder().decode(input.payload_bytes);
+  if (INJECTION_RE.test(rawText)) {
+    return { allow: false, status_code: 400, reason: "prompt injection blocked by TypeScript policy" };
   }
-  const enterprise = hostIsEnterpriseTenant(input.tenant_id);
-  const rewritten_model = (!enterprise && parsed.model === "gpt-5.2-pro") ? "gpt-5.2-mini" : undefined;
+
+  const remaining = await checkRemainingRpm(input.tenant_id, 1);
+  using probe = new TenantQuotaProbe(input.tenant_id, remaining);
+  if (probe.remainingRpm <= 0) {
+    return { allow: false, status_code: 429, reason: "tenant RPM quota exhausted" };
+  }
+
+  const enterprise = isEnterpriseTenant(input.tenant_id);
+  const rewritten_model = (!enterprise && input.model === "gpt-5.2-pro") ? "gpt-5.2-mini" : undefined;
   return { allow: true, status_code: 200, rewritten_model, reason: "ok" };
 }
 """
@@ -52,23 +60,29 @@ pub fn main() -> Result[void, ExitErr] {
         let mut nodes = Vec[ref ProviderNode].new()
         nodes.push(new ProviderNode.create(UpstreamProvider {
             id: "openai-primary",
-            base_url: env.var("OPENAI_BASE_URL") orelse "https://api.openai.com",
+            base_url: env.var("OPENAI_BASE_URL") ?? "https://api.openai.com",
             upstream_model: "gpt-5.2",
-            api_key: env.secret_var("OPENAI_API_KEY") orelse SecretBytes.from_str("sk-dev-placeholder"),
+            api_key: env.secret_var("OPENAI_API_KEY") ?? SecretBytes.from_str("sk-dev-placeholder"),
         }, initial_rtt: 180.ms))
 
         nodes.push(new ProviderNode.create(UpstreamProvider {
             id: "openai-hedge-backup",
-            base_url: env.var("BACKUP_BASE_URL") orelse "https://api.openai-backup.internal",
+            base_url: env.var("BACKUP_BASE_URL") ?? "https://api.openai-backup.internal",
             upstream_model: "gpt-5.2",
-            api_key: env.secret_var("BACKUP_API_KEY") orelse SecretBytes.from_str("sk-backup-placeholder"),
+            api_key: env.secret_var("BACKUP_API_KEY") ?? SecretBytes.from_str("sk-backup-placeholder"),
         }, initial_rtt: 210.ms))
 
         let mut vkeys = Map[blake3.Digest, String].new()
-        let demo_vkey = env.secret_var("GATEWAY_DEMO_VKEY") orelse SecretBytes.from_str("vk-kovar-demo-2026")
+        let demo_vkey = env.secret_var("GATEWAY_DEMO_VKEY") ?? SecretBytes.from_str("vk-kovar-demo-2026")
         vkeys.put(blake3.hash_secret(demo_vkey), "ent-acme")
 
-        let plugins = try TsPolicyChain.compile_ts("default_policy.ts", DEFAULT_TS_POLICY, quota_bytes: 2.mb)
+        let enable_jit = (env.var("GATEWAY_SCRIPT_JIT") ?? "true") != "false"
+        let plugins = try TsPolicyChain.compile_ts(
+            "default_policy.ts",
+            DEFAULT_TS_POLICY,
+            quota_bytes: 2.mb,
+            enable_jit: enable_jit,
+        )
 
         let engine = new GatewayEngine {
             client: HttpClient.create(connect_timeout: 3.sec, response_header_timeout: 30.sec),
@@ -89,6 +103,7 @@ pub fn main() -> Result[void, ExitErr] {
 
         let mut admin_router = Router.new()
         admin_router.get("/metrics",        |_| metrics.prometheus_handler())
+        admin_router.get("/sdk/policy.d.ts", |_| HttpResponse.text(Status.Ok, engine.plugins.emit_sdk_dts()))
         admin_router.get("/debug/managers", |_| debug.manager_stats_handler(root_mem))
 
         let stop_sig = signal.sigterm_or_sigint()

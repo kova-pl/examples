@@ -1,8 +1,10 @@
-//! Root assembly, per-request `HttpMgr` arena wiring, and cancel-shielded WAL checkpoint shutdown.
+//! Root assembly, `comptime` outer route synthesis, per-request `HttpMgr` arena wiring,
+//! and cancel-shielded WAL checkpoint shutdown.
 
 package admin_svc
 
 import std.mem.GlobalSlabMgr
+import std.meta
 import std.net.http.{HttpMgr, HttpServer, Router, middleware}
 import std.obs.metrics.Registry
 import std.os.{env, signal}
@@ -10,6 +12,29 @@ import std.runtime.{ExitErr, Runtime}
 import std.sql.Pool
 import std.task.{Supervisor, with_cancel_shield}
 import x.sqlite.sqlite_driver
+
+/// Synthesizes outer HTTP route + RBAC wrappers at compile time from Tier-3 `@route` and `@require_role`
+/// annotations on `AdminApp` (`0` runtime reflection, `0` heap boxing, `0` body mutation).
+pub fn mount_admin_routes(router: ref mut Router, app: ref AdminApp) -> void {
+    comptime for method_meta in meta.methods_of[comptime AdminApp]() {
+        if let Some(rt) = meta.find_annotation[comptime route](method_meta) {
+            if let Some(rbac) = meta.find_annotation[comptime require_role](method_meta) {
+                router.add_wrapped(
+                    rt.method,
+                    rt.path,
+                    |next| RequireAuthMiddleware {
+                        auth: app.auth,
+                        min_role: rbac.min,
+                        next: next,
+                    },
+                    |req| method_meta.invoke(app, req),
+                )
+            } else {
+                router.add(rt.method, rt.path, |req| method_meta.invoke(app, req))
+            }
+        }
+    }
+}
 
 /// Builds the HTTP route tree shared identically between `main()` and `TestServer`.
 pub fn build_router(app: ref AdminApp, metrics: ref Registry) -> Router {
@@ -20,29 +45,7 @@ pub fn build_router(app: ref AdminApp, metrics: ref Registry) -> Router {
     router.use(middleware.Timeout.new(10.sec))
     router.use(middleware.ConcurrencyLimit.new(4096))
 
-    let mut pub_v1 = router.group("/api/v1/auth")
-    pub_v1.post("/register", |req| app.handle_register(req))
-    pub_v1.post("/login",    |req| app.handle_login(req))
-    pub_v1.post("/refresh",  |req| app.handle_refresh(req))
-
-    let mut authed_v1 = router.group("/api/v1")
-    authed_v1.use_wrap(|next| RequireAuthMiddleware {
-        auth: app.auth,
-        min_role: Role.Viewer,
-        next: next,
-    })
-    authed_v1.get("/me",           |req| app.handle_me(req))
-    authed_v1.post("/auth/logout", |req| app.handle_logout(req))
-
-    let mut admin_v1 = router.group("/api/v1/admin")
-    admin_v1.use_wrap(|next| RequireAuthMiddleware {
-        auth: app.auth,
-        min_role: Role.Admin,
-        next: next,
-    })
-    admin_v1.get("/users",        |req| app.handle_list_users(req))
-    admin_v1.patch("/users/{id}", |req| app.handle_patch_user(req))
-
+    mount_admin_routes(&mut router, app)
     router.get("/metrics", |_| metrics.prometheus_handler())
     return router
 }
@@ -52,10 +55,8 @@ pub fn main() -> Result[void, ExitErr] {
     let root_sup = Supervisor.create(max_tasks: 16384)
 
     return Runtime.boot with (mem: root_mem, task: root_sup, err: root_sup) {
-        let db_dsn = env.var("ADMIN_SQLITE_DSN") orelse "file:./admin_console.db"
-        let jwt_seed = env.secret_var("ADMIN_ED25519_SEED") orelse {
-            context.rng.random_secret_bytes(32)
-        }
+        let db_dsn = env.var("ADMIN_SQLITE_DSN") ?? "file:./admin_console.db"
+        let jwt_seed = env.secret_var("ADMIN_ED25519_SEED") ?? context.rng.random_secret_bytes(32)
 
         using let mut pool = try Pool.connect(
             driver: sqlite_driver(),
@@ -63,7 +64,7 @@ pub fn main() -> Result[void, ExitErr] {
             max_conns: 16,
         )
         defer {
-            // Shield final WAL passive checkpoint from sticky shutdown cancellation.
+            // Shield final WAL passive checkpoint from sticky level-triggered cancellation.
             with_cancel_shield(timeout: 3.sec) {
                 pool.exec(sql"PRAGMA wal_checkpoint(TRUNCATE)") catch |_| {}
             }

@@ -1,9 +1,11 @@
-//! Pure-value domain models, redacted `SecretBytes` credentials, and three-state `Patch[T]` DTOs.
+//! Pure-value domain models, Tier-3 route governance annotations, redacted `SecretBytes`,
+//! and three-state `Patch[T]` DTOs.
 
 package admin_svc
 
 import std.crypto.SecretBytes
 import std.encoding.json.{Patch}
+import std.net.http.{Method}
 import std.sql.FromRow
 import std.uuid.Uuid
 
@@ -18,7 +20,9 @@ pub enum Role {
 }
 
 impl Role {
-    @pure @no_alloc @no_suspend
+    @pure
+    @no_alloc
+    @no_suspend
     pub fn as_str(self) -> String {
         return match self {
             .Admin => "admin",
@@ -27,7 +31,9 @@ impl Role {
         }
     }
 
-    @pure @no_alloc @no_suspend
+    @pure
+    @no_alloc
+    @no_suspend
     pub fn from_db(raw: String) -> Result[Role, DomainErr] {
         return match raw {
             "admin" => Ok(Role.Admin),
@@ -37,7 +43,9 @@ impl Role {
         }
     }
 
-    @pure @no_alloc @no_suspend
+    @pure
+    @no_alloc
+    @no_suspend
     pub fn permits(self, required: Role) -> bool {
         let rank = match self {
             .Admin => 3,
@@ -51,6 +59,22 @@ impl Role {
         }
         return rank >= req_rank
     }
+}
+
+/// Tier-3 compile-time HTTP endpoint descriptor inspected by `comptime` outer router builders.
+///
+/// @canon Declarative protocol metadata wraps endpoints externally at compile time without mutating method bodies.
+/// @rejected(refs=[route, require_role]) Spring-style runtime proxy AOP and body-mutating decorators; rejected because hidden pointcuts break local control-flow reasoning and fail on direct `self.method()` calls.
+@annotation
+pub struct route {
+    pub method: Method,
+    pub path: String,
+}
+
+/// Tier-3 compile-time RBAC policy bound to outer route wrappers (`0` runtime reflection).
+@annotation
+pub struct require_role {
+    pub min: Role,
 }
 
 /// `SecretBytes` guarantees `[REDACTED]` formatting in logs/traces and zeroes memory on arena reset.
@@ -89,7 +113,7 @@ pub struct UpdateUserPatchReq {
     pub disabled: Patch[bool] = .Absent,
 }
 
-@derive(Json)
+@derive(Eq, Debug, Json)
 @json(rename_all: .snake_case)
 pub struct UserView {
     pub id: Uuid,

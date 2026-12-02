@@ -79,7 +79,11 @@ impl AuthService {
     }
 
     /// Issues a short-lived signed Ed25519 token and a 32-byte random refresh token.
-    /// Only the BLAKE3 digest of the refresh token is persisted in SQLite.
+    ///
+    /// @invariant(
+    ///     refs=[IssuedTokens],
+    ///     verified_by=[test "register, single-use refresh rotation, RBAC enforcement, and ManualClock token expiry"]
+    /// ) Raw refresh secret is returned once to the caller; SQLite stores only `refresh_blake3`.
     pub fn issue_token_pair(self, user: UserView, session_id: Uuid) -> Result[IssuedTokens, AuthErr] {
         let now_sec = context.clock.wall_now().epoch_secs()
         let exp_sec = now_sec + i64.from(self.access_ttl.to_secs())
@@ -94,7 +98,7 @@ impl AuthService {
         }
         let payload_bytes = json.marshal_bytes(claims)
         let sig = self.signing_key.sign(payload_bytes.as_slice())
-        let access_tok = base64.url_encode(payload_bytes.as_slice()) ++ "." ++ base64.url_encode(sig.as_bytes())
+        let access_tok = base64.url_encode(payload_bytes.as_slice()) + "." + base64.url_encode(sig.as_bytes())
 
         let raw_refresh = context.rng.random_secret_bytes(32)
         let refresh_str = base64.url_encode_secret(raw_refresh)
@@ -141,7 +145,7 @@ impl AuthService {
     }
 }
 
-/// Composable HTTP authentication middleware pushing `AuthPrincipal` onto a 16-byte stack frame.
+/// Composable HTTP authentication wrapper pushing `AuthPrincipal` onto a 16-byte stack evidence frame (`0` malloc).
 pub struct RequireAuthMiddleware[Next: Service[HttpRequest, Resp = HttpResponse, Err = HttpErr]] {
     pub auth: ref AuthService,
     pub min_role: Role,
@@ -155,7 +159,7 @@ impl[Next: Service[HttpRequest, Resp = HttpResponse, Err = HttpErr]] Service[Htt
     type Err = HttpErr
 
     pub fn call(self, req: HttpRequest) -> Result[HttpResponse, HttpErr] {
-        let bearer = req.headers().bearer_token() orelse {
+        let Some(bearer) = req.headers().bearer_token() else {
             return Ok(HttpResponse.json_err(Status.Unauthorized, "missing Authorization Bearer header"))
         }
 
@@ -166,7 +170,7 @@ impl[Next: Service[HttpRequest, Resp = HttpResponse, Err = HttpErr]] Service[Htt
         if !principal.role.permits(self.min_role) {
             return Ok(HttpResponse.json_err(
                 Status.Forbidden,
-                "insufficient role: required " ++ self.min_role.as_str(),
+                "insufficient role: required " + self.min_role.as_str(),
             ))
         }
 

@@ -39,9 +39,12 @@ test "register, single-use refresh rotation, RBAC enforcement, and ManualClock t
         ))
         try expect_eq(reg_admin.status(), Status.Created)
         let admin_tokens = try reg_admin.decode_json[AuthTokensResp](max_bytes: 16.kb)
-        try expect_eq(admin_tokens.user.role, Role.Admin)
+        inspect(
+            (admin_tokens.user.username, admin_tokens.user.role, admin_tokens.user.disabled),
+            content: "(\"founder\", Role.Admin, false)",
+        )
 
-        // 2. Second user defaults to `Role.Viewer` and is blocked from `/api/v1/admin/users`.
+        // 2. Second user defaults to `Role.Viewer` and is blocked by `@require_role(min: Role.Admin)`.
         using let mut reg_viewer = try client.post_json("/api/v1/auth/register", (
             email: "guest@kovar.dev",
             username: "guest",
@@ -82,7 +85,7 @@ test.sim "AtomicFile audit checkpoint survives simulated power-loss dirty-page d
         using let mut pool = try Pool.connect(driver: sqlite_driver(), dsn: "file::memory:", max_conns: 1)
         let repo = AdminRepo { db: pool }
         let backup_dir = try context.fs.open_dir_create("checkpoints")
-        let snap = Bytes.from_static("{"last_audit_seq":1024,"integrity":"ok"}")
+        let snap = Bytes.from_static("{\"last_audit_seq\":1024,\"integrity\":\"ok\"}")
         try repo.export_audit_checkpoint(backup_dir, "audit_latest.json", snap)
         return Ok(snap)
     })

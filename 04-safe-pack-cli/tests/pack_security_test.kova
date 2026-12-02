@@ -1,22 +1,46 @@
-//! Security regression tests for `.env` subshell-syntax rejection, CSV formula neutralization,
-//! and Tar/Zstd round-trip confinement.
+//! Security regression tests for `.env` subshell-syntax rejection, `x.yaml` `!tag` & Billion Laughs
+//! confinement, CSV formula neutralization, `@no_alloc` LZ4 slices, and streaming Tar/Zstd confinement.
 
 package safepack
 
-import std.bytes.Bytes
-import std.compress.{TarArchiveEntry, TarEntryKind}
+import std.bytes.{ByteBuffer, Bytes}
+import std.compress.{DecompressLimits, TarArchiveEntry, TarEntryKind}
 import std.dotenv.DotenvErrKind
 import std.testing.{expect_eq}
+import x.yaml.YamlErrKind
 
 test "std.dotenv rejects subshell expansion syntax without mutating process environment" {
-    let untrusted_dotenv = "RELEASE_CHANNEL=stable
-BUILD_TAG="$(hostname)"
-"
+    let untrusted_dotenv = "RELEASE_CHANNEL=stable\nBUILD_TAG=\"$(hostname)\"\n"
     let rejected = match load_hermetic_env(untrusted_dotenv) {
         Err(ConfigErr.Dotenv(err)) => err.kind == DotenvErrKind.CommandSubstitutionForbidden,
         _ => false,
     }
     try expect_eq(rejected, true)
+}
+
+test "x.yaml blocks arbitrary !tag constructors and Billion Laughs alias bombs" {
+    let evil_tag_yaml = "profile: !!python/object/apply:os.system [\"id\"]\n"
+    let tag_blocked = match decode_confined_policy_yaml(evil_tag_yaml) {
+        Err(ConfigErr.Yaml(err, _diag)) => err.kind == YamlErrKind.ForbiddenTag,
+        _ => false,
+    }
+    try expect_eq(tag_blocked, true)
+
+    let billion_laughs_yaml = """
+a0: &a0 "kovar"
+a1: &a1 [*a0, *a0, *a0, *a0, *a0, *a0, *a0, *a0]
+a2: &a2 [*a1, *a1, *a1, *a1, *a1, *a1, *a1, *a1]
+a3: &a3 [*a2, *a2, *a2, *a2, *a2, *a2, *a2, *a2]
+profile: *a3
+"""
+    let bomb_halted = match decode_confined_policy_yaml(billion_laughs_yaml) {
+        Err(ConfigErr.Yaml(err, _diag)) => {
+            err.kind == YamlErrKind.AliasExpansionBudgetExceeded ||
+                err.kind == YamlErrKind.ExpandedBytesBudgetExceeded
+        }
+        _ => false,
+    }
+    try expect_eq(bomb_halted, true)
 }
 
 test "safe_spreadsheet CSV writer neutralizes leading spreadsheet formula prefixes" {
@@ -33,12 +57,31 @@ test "safe_spreadsheet CSV writer neutralizes leading spreadsheet formula prefix
     try expect_eq(text.contains("'=SUM"), true)
 }
 
-test "pure-Kovar Tar + Zstd bundle round-trips cleanly under bounded DecompressLimits" {
+test "@no_alloc LZ4 caller-buffer block codec round-trips index bytes cleanly" {
+    let src = ByteBuffer.from_slice("kovar-index-header-v0.4.2-kovar-index-header-v0.4.2".as_bytes())
+    defer src.destroy()
+    let compressed = ByteBuffer.with_capacity(256)
+    defer compressed.destroy()
+    let restored = ByteBuffer.with_capacity(256)
+    defer restored.destroy()
+
+    try pack_index_block_lz4(compressed, src, i64.from(src.len()))
+    let limits = DecompressLimits {
+        max_output_bytes: 256,
+        max_expansion_ratio: 16,
+        max_window_bytes: 65_536,
+        max_entries: 1,
+    }
+    try unpack_index_block_lz4(restored, compressed, i64.from(compressed.len()), limits)
+    try expect_eq(restored.as_slice() == src.as_slice(), true)
+}
+
+test "pure-Kovar streaming PAX Tar + Zstd bundle round-trips cleanly under bounded DecompressLimits" {
     let out_dir = try context.fs.open_dir_create("dist")
-    let payload = Bytes.owned_from_slice("kovar-release-binary-payload-v0.4.0".as_bytes())
+    let payload = Bytes.owned_from_slice("kovar-release-binary-payload-v0.4.2".as_bytes())
     let entries: [1]TarArchiveEntry = [
         TarArchiveEntry {
-            path: "bin/kovar-demo",
+            path: "packages/artifacts/long-utf8-release-path-kovar-v0.4.2/bin/kovar-demo",
             data: payload,
             mode: 0o755,
             mtime: 1_764_500_000,

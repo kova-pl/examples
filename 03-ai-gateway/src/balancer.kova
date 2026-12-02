@@ -30,8 +30,10 @@ impl ProviderNode {
     }
 
     /// Computes `ewma_latency_us * (inflight + 1)`.
-    /// Marked `@no_suspend` so the compiler statically rejects holding `MutexGuard` across I/O.
-    @no_alloc @no_suspend
+    ///
+    /// @hazard(refs=[EwmaState, Mutex]) `@no_suspend` statically rejects any coroutine I/O call while holding `MutexGuard`, preventing convoy stalls across fiber parking.
+    @no_alloc
+    @no_suspend
     pub fn peak_ewma_score(self) -> f64 {
         let active = f64.from(self.inflight.load(.Acquire))
         let ewma_us = {
@@ -41,12 +43,14 @@ impl ProviderNode {
         return ewma_us * (active + 1.0)
     }
 
-    @no_alloc @no_suspend
+    @no_alloc
+    @no_suspend
     pub fn on_acquire(self) -> void {
         let _ = self.inflight.fetch_add(1, .AcqRel)
     }
 
-    @no_alloc @no_suspend
+    @no_alloc
+    @no_suspend
     pub fn on_complete(self, sample: Duration, failed: bool) -> void {
         let _ = self.inflight.fetch_sub(1, .AcqRel)
         let penalty = if failed { 4.0 } else { 1.0 }

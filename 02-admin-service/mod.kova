@@ -4,7 +4,7 @@ pub const mod_info = Mod {
     name: "admin_service",
     fingerprint: 0x5c19_a740e82d3104,
     version: "0.1.0",
-    kova: "0.4.0",
+    kova: "0.4.2",
     capabilities: [.net, .fs, .env],
     deps: .{
         sql: .workspace,

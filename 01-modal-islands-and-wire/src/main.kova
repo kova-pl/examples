@@ -1,24 +1,32 @@
-//! Entry point demonstrating modal memory islands and zero-allocation wire parsing.
+//! Entry point demonstrating modal memory islands, parallel sub-island splicing, and zero-alloc wire parsing.
 
 package wire_demo
 
 import std.fmt.{fmt_i64}
 
 pub fn main() -> Result[void, WireErr] {
-    let frozen_topo = compile_frozen_topology(revision: 7)
-    let summary = summarize_frozen_topology(&frozen_topo)
+    let frozen_base = compile_frozen_topology(revision: 7)
+    let shard_specs: [2]ShardBuildSpec = [
+        ShardBuildSpec { region: "ap-southeast-1", base_weight: 60 },
+        ShardBuildSpec { region: "eu-central-1", base_weight: 40 },
+    ]
+    let sharded_topo = compile_parallel_sharded_topology(&frozen_base, shard_specs[0..2], next_revision: 8)
+    let summary = summarize_frozen_topology(&sharded_topo)
 
     let mut sessions = SessionTable.create(capacity: 16)
     let sid = sessions.open(stream_id: 3, route_name: summary.root_name)
     let _ = sessions.record_bytes(sid, delta: 1024)
 
-    let sample_json = "{"tenant":{"id":"acme"},"ignored_blob":[1,2,3,4],"request":{"model":"gpt-5.2","priority":1}}".as_bytes()
+    let sample_json = "{\"tenant\":{\"id\":\"acme\"},\"ignored_blob\":[1,2,3,4],\"request\":{\"model\":\"gpt-5.2\",\"priority\":1}}".as_bytes()
     let env = try extract_route_envelope(sample_json)
     let tok_count = try count_statsd_tokens("gateway.ttft_ms:18.5|ms|#tenant:acme".as_bytes())
 
-    println("topology=" ++ summary.root_name ++ " weight=" ++ fmt_i64(i64.from(summary.total_weight)) ++
-        " model_bytes=" ++ fmt_i64(i64.from(env.model.len())) ++
-        " statsd_tokens=" ++ fmt_i64(i64.from(tok_count)))
+    println(
+        "topology=" + summary.root_name +
+        " weight=" + fmt_i64(i64.from(summary.total_weight)) +
+        " model_bytes=" + fmt_i64(i64.from(env.model.len())) +
+        " statsd_tokens=" + fmt_i64(i64.from(tok_count)),
+    )
 
     let _ = sessions.close_session(sid)
     return Ok(void)

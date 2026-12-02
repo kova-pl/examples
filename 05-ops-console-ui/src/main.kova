@@ -1,11 +1,11 @@
-//! Desktop and WebAssembly entry point mounting `ops_console_ui` with `AgentBridge` enabled.
+//! Desktop and WebAssembly entry point mounting `ops_console_ui` over `x.ui` with `AgentBridge`.
 
 package ops_ui
 
 import std.collections.Vec
 import std.config.SecretString
 import std.runtime.{ExitErr, Runtime}
-import std.ui.{AppHost, UiKey, WindowConfig}
+import x.ui.{AppHost, UiKey, WindowConfig}
 
 pub fn sample_fleet() -> Vec[UpstreamRow] {
     let mut rows = Vec[UpstreamRow].with_capacity(3)

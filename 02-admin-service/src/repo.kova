@@ -155,7 +155,7 @@ impl AdminRepo {
             RETURNING user_id
         """)
 
-        let owner_id_str = owner_opt orelse {
+        let Some(owner_id_str) = owner_opt else {
             return Err(DomainErr.SessionExpiredOrRevoked)
         }
         let uid = Uuid.parse(owner_id_str) catch |_| {
@@ -214,6 +214,11 @@ impl AdminRepo {
 
     /// Exports an audit checkpoint into `backup_dir` using monotonic `with (fs: backup_dir)`
     /// narrowing and `AtomicFile` (`sync_data` -> `close` -> `rename` -> parent `sync_dir`).
+    ///
+    /// @invariant(
+    ///     refs=[AtomicFile],
+    ///     verified_by=[test.sim "AtomicFile audit checkpoint survives simulated power-loss dirty-page drop"]
+    /// ) Uncommitted temp files are cleaned on error via `errdefer`; committed checkpoints survive power-loss page drops.
     pub fn export_audit_checkpoint(self, backup_dir: Dir, filename: String, payload: Bytes) -> Result[void, IoErr] {
         with (fs: backup_dir) {
             using let mut af = try AtomicFile.create(filename)

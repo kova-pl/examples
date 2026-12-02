@@ -25,7 +25,8 @@ pub struct GatewayEngine {
 }
 
 impl GatewayEngine {
-    @pure @no_suspend
+    @pure
+    @no_suspend
     fn hash_prompt_key(req: ChatCompletionReq) -> blake3.Digest {
         let mut hasher = blake3.Hasher.new()
         hasher.update(req.model.as_bytes())
@@ -37,11 +38,11 @@ impl GatewayEngine {
     }
 
     fn authenticate_tenant(self, req: HttpRequest) -> Result[String, HttpResponse] {
-        let raw_bearer = req.headers().bearer_secret() orelse {
+        let Some(raw_bearer) = req.headers().bearer_secret() else {
             return Err(HttpResponse.json_err(Status.Unauthorized, "missing gateway virtual API key"))
         }
         let key_digest = blake3.hash_secret(raw_bearer)
-        let tenant = self.virtual_keys.get(key_digest) orelse {
+        let Some(tenant) = self.virtual_keys.get(key_digest) else {
             return Err(HttpResponse.json_err(Status.Unauthorized, "invalid virtual API key"))
         }
         return Ok(tenant)
@@ -69,7 +70,7 @@ impl GatewayEngine {
 
             let governed_req = self.plugins.evaluate_request(
                 parsed_req,
-                body_bytes.as_utf8_lossy(),
+                body_bytes.as_slice(),
                 tenant_id,
             ) catch |fault| {
                 self.plugin_rejects.inc(1)
@@ -105,12 +106,12 @@ impl GatewayEngine {
             }
         }
 
-        let (primary, backup_opt) = self.balancer.pick_primary_and_hedge() orelse {
+        let Some((primary, backup_opt)) = self.balancer.pick_primary_and_hedge() else {
             return Ok(HttpResponse.json_err(Status.ServiceUnavailable, "no upstream LLM providers configured"))
         }
 
         // Launch hedged backup request if primary exceeds `hedge_delay`; winning branch immediately
-        // sets sticky cancellation on the slower branch.
+        // sets sticky level-triggered cancellation on the slower branch.
         let resp_dto = match backup_opt {
             None => try self.call_upstream_once(primary, chat_req),
             Some(backup) => {
@@ -149,7 +150,7 @@ impl GatewayEngine {
 
         let upstream_body = ChatCompletionReq { model: node.cfg.upstream_model, ..chat_req }
         using let mut up_resp = try self.client
-            .post(node.cfg.base_url ++ "/v1/chat/completions")
+            .post(node.cfg.base_url + "/v1/chat/completions")
             .bearer_secret(node.cfg.api_key)
             .json_body(upstream_body)
             .send()
@@ -173,7 +174,7 @@ impl GatewayEngine {
         chat_req: ChatCompletionReq,
         tenant_id: String,
     ) -> Result[HttpResponse, HttpErr] {
-        let (primary, _) = self.balancer.pick_primary_and_hedge() orelse {
+        let Some((primary, _)) = self.balancer.pick_primary_and_hedge() else {
             return Ok(HttpResponse.json_err(Status.ServiceUnavailable, "no upstream LLM providers"))
         }
 
@@ -187,7 +188,7 @@ impl GatewayEngine {
 
             let upstream_req = ChatCompletionReq { model: primary.cfg.upstream_model, ..chat_req }
             using let mut up_resp = try self.client
-                .post(primary.cfg.base_url ++ "/v1/chat/completions")
+                .post(primary.cfg.base_url + "/v1/chat/completions")
                 .bearer_secret(primary.cfg.api_key)
                 .json_body(upstream_req)
                 .send()

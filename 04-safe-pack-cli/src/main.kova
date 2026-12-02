@@ -5,7 +5,6 @@ package safepack
 import build_cfg
 import std.cli.{Arg, CliApp, Command}
 import std.fmt.{fmt_i64}
-import std.os
 import std.runtime.{ExitErr, Runtime}
 
 fn build_cli() -> CliApp {
@@ -15,7 +14,8 @@ fn build_cli() -> CliApp {
             Command.new("verify")
                 .about("Verify integrity and decompression bounds of a .tar.zst bundle")
                 .arg(Arg.positional("bundle").required(true))
-                .arg(Arg.option("manifest").short('m').default_value("release.toml")),
+                .arg(Arg.option("manifest").short('m').default_value("release.toml"))
+                .arg(Arg.option("policy").short('p')),
         )
         .subcommand(
             Command.new("unpack")
@@ -31,23 +31,37 @@ pub fn main() -> Result[void, ExitErr] {
         let matches = try app.parse_env()
 
         if let Some(sub) = matches.subcommand_matches("verify") {
-            let manifest_path = sub.get_str("manifest") orelse "release.toml"
-            let bundle_path = sub.get_str("bundle") orelse return Err(ExitErr.Usage)
+            let manifest_path = sub.get_str("manifest") ?? "release.toml"
+            let Some(bundle_path) = sub.get_str("bundle") else {
+                return Err(ExitErr.Usage)
+            }
 
             let raw_toml = try context.fs.read_to_string_bounded(manifest_path, max_bytes: 256.kb)
             let manifest = decode_release_manifest(raw_toml) catch |_| return Err(ExitErr.Config)
-            let archive = try context.fs.read_bounded(bundle_path, max_bytes: 128.mb)
 
-            let verified_entries = verify_tar_zst_archive(archive.as_slice(), manifest.limits) catch |_| {
+            let effective_limits = if let Some(policy_path) = sub.get_str("policy") {
+                let raw_yaml = try context.fs.read_to_string_bounded(policy_path, max_bytes: 256.kb)
+                let policy = decode_confined_policy_yaml(raw_yaml) catch |_| return Err(ExitErr.Config)
+                policy.limits
+            } else {
+                manifest.limits
+            }
+
+            let archive = try context.fs.read_bounded(bundle_path, max_bytes: 128.mb)
+            let verified_entries = verify_tar_zst_archive(archive.as_slice(), effective_limits) catch |_| {
                 return Err(ExitErr.VerificationFailed)
             }
-            println("verified bundle=" ++ bundle_path ++ " entries=" ++ fmt_i64(i64.from(verified_entries)))
+            println("verified bundle=" + bundle_path + " entries=" + fmt_i64(i64.from(verified_entries)))
             return Ok(void)
         }
 
         if let Some(sub) = matches.subcommand_matches("unpack") {
-            let archive_path = sub.get_str("archive") orelse return Err(ExitErr.Usage)
-            let out_path = sub.get_str("out-dir") orelse return Err(ExitErr.Usage)
+            let Some(archive_path) = sub.get_str("archive") else {
+                return Err(ExitErr.Usage)
+            }
+            let Some(out_path) = sub.get_str("out-dir") else {
+                return Err(ExitErr.Usage)
+            }
 
             let limits = PackLimitsCfg {
                 max_output_mb: build_cfg.default_max_mb,
@@ -59,7 +73,7 @@ pub fn main() -> Result[void, ExitErr] {
             let count = extract_confined_zip(target_dir, raw_zip.as_slice(), limits) catch |_| {
                 return Err(ExitErr.VerificationFailed)
             }
-            println("extracted files=" ++ fmt_i64(i64.from(count)) ++ " into " ++ out_path)
+            println("extracted files=" + fmt_i64(i64.from(count)) + " into " + out_path)
             return Ok(void)
         }
 
