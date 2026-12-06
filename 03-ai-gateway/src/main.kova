@@ -65,7 +65,7 @@ pub fn main() -> Result[void, ExitErr] {
         }, initial_rtt: 210.ms))
 
         let mut vkeys = Map[blake3.Digest, String].new()
-        let demo_vkey = env.secret_var("GATEWAY_DEMO_VKEY") orelse SecretBytes.from_str("vk-kovar-demo-2026")
+        let demo_vkey = env.secret_var("GATEWAY_DEMO_VKEY") orelse SecretBytes.from_str("vk-kova-demo-2026")
         vkeys.put(blake3.hash_secret(demo_vkey), "ent-acme")
 
         let plugins = try TsPolicyChain.compile_ts("default_policy.ts", DEFAULT_TS_POLICY, quota_bytes: 2.mb)

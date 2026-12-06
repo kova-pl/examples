@@ -33,12 +33,12 @@ test "safe_spreadsheet CSV writer neutralizes leading spreadsheet formula prefix
     try expect_eq(text.contains("'=SUM"), true)
 }
 
-test "pure-Kovar Tar + Zstd bundle round-trips cleanly under bounded DecompressLimits" {
+test "pure-Kova Tar + Zstd bundle round-trips cleanly under bounded DecompressLimits" {
     let out_dir = try context.fs.open_dir_create("dist")
-    let payload = Bytes.owned_from_slice("kovar-release-binary-payload-v0.4.0".as_bytes())
+    let payload = Bytes.owned_from_slice("kova-release-binary-payload-v0.4.0".as_bytes())
     let entries: [1]TarArchiveEntry = [
         TarArchiveEntry {
-            path: "bin/kovar-demo",
+            path: "bin/kova-demo",
             data: payload,
             mode: 0o755,
             mtime: 1_764_500_000,

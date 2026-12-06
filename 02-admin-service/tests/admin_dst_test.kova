@@ -33,7 +33,7 @@ test "register, single-use refresh rotation, RBAC enforcement, and ManualClock t
 
         // 1. First user automatically receives `Role.Admin`.
         using let mut reg_admin = try client.post_json("/api/v1/auth/register", (
-            email: "founder@kovar.dev",
+            email: "founder@kova.dev",
             username: "founder",
             password: "correct-horse-battery",
         ))
@@ -43,7 +43,7 @@ test "register, single-use refresh rotation, RBAC enforcement, and ManualClock t
 
         // 2. Second user defaults to `Role.Viewer` and is blocked from `/api/v1/admin/users`.
         using let mut reg_viewer = try client.post_json("/api/v1/auth/register", (
-            email: "guest@kovar.dev",
+            email: "guest@kova.dev",
             username: "guest",
             password: "viewer-safe-password",
         ))

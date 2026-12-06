@@ -1,4 +1,4 @@
-# Kovar build cache, lockfile artifacts, and binary summaries
+# Kova build cache, lockfile artifacts, and binary summaries
 .kova-cache/
 keel-out/
 target/

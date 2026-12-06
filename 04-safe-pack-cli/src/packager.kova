@@ -1,4 +1,4 @@
-//! Pure-Kovar streaming `Tar` + `zstd` bundler and bomb/traversal-confined `Zip`/`Tar` extractor.
+//! Pure-Kova streaming `Tar` + `zstd` bundler and bomb/traversal-confined `Zip`/`Tar` extractor.
 
 package safepack
 

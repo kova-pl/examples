@@ -43,7 +43,7 @@ pub fn main() -> Result[void, ExitErr] {
 
         return AppHost.run(
             WindowConfig {
-                title: "Kovar AI Gateway Operations Console",
+                title: "Kova AI Gateway Operations Console",
                 width: 1280,
                 height: 800,
                 enable_agent_bridge: true,

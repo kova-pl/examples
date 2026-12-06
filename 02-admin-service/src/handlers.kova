@@ -42,7 +42,7 @@ impl AdminApp {
             let now_ms = context.clock.wall_now().epoch_millis()
             let user_id = Uuid.new_v7()
             let session_id = Uuid.new_v7()
-            let ua = (req.headers().get("user-agent") orelse "kovar-client/0.4").to_string()
+            let ua = (req.headers().get("user-agent") orelse "kova-client/0.4").to_string()
 
             let tx_res = self.repo.db.in_tx(|mut tx: DbTx| -> Result[AuthTokensResp, DomainErr | AuthErr | DbErr] {
                 let existing = try self.repo.count_users_tx(mut tx)
@@ -120,7 +120,7 @@ impl AdminApp {
             }
 
             let session_id = Uuid.new_v7()
-            let ua = (req.headers().get("user-agent") orelse "kovar-client/0.4").to_string()
+            let ua = (req.headers().get("user-agent") orelse "kova-client/0.4").to_string()
             let issued = self.auth.issue_token_pair(user_view, session_id) catch |_| return Err(HttpErr.Internal)
 
             self.repo.db.in_tx(|mut tx: DbTx| -> Result[void, DbErr] {
@@ -157,7 +157,7 @@ impl AdminApp {
 
         let now_ms = context.clock.wall_now().epoch_millis()
         let token_hash = self.auth.hash_refresh_token(input.refresh_token)
-        let ua = (req.headers().get("user-agent") orelse "kovar-client/0.4").to_string()
+        let ua = (req.headers().get("user-agent") orelse "kova-client/0.4").to_string()
 
         let rotated = self.repo.db.in_tx(|mut tx: DbTx| -> Result[AuthTokensResp, DbErr | DomainErr | AuthErr] {
             let uid = try self.repo.consume_refresh_token_tx(mut tx, token_hash, now_ms)

@@ -10,7 +10,7 @@ import std.runtime.{ExitErr, Runtime}
 
 fn build_cli() -> CliApp {
     return CliApp.new("safe-pack", version: "0.1.0")
-        .about("Hermetic release bundler and confined archive extractor in pure Kovar")
+        .about("Hermetic release bundler and confined archive extractor in pure Kova")
         .subcommand(
             Command.new("verify")
                 .about("Verify integrity and decompression bounds of a .tar.zst bundle")

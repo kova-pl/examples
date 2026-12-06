@@ -1,4 +1,4 @@
-//! Root workspace manifest for idiomatic Kovar examples.
+//! Root workspace manifest for idiomatic Kova examples.
 //!
 //! Parsed purely as static data (zero code execution) by `kova` / `keelc`
 //! with shared `<workspace>/kova.lock`, `.kova-cache/graph.bin`, and cross-worktree CAS.

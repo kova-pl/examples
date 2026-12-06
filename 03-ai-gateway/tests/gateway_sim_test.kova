@@ -79,7 +79,7 @@ test.sim "hedged routing beats a 900ms primary latency spike in ~240ms virtual t
         .json_body((
             model: "gpt-5.2",
             temperature: 0.0,
-            messages: [(role: "user", content: "Hello Kovar!")],
+            messages: [(role: "user", content: "Hello Kova!")],
         ))
         .send()
 
