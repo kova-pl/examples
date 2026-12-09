@@ -1,6 +1,6 @@
 //! Root workspace manifest for idiomatic Kova examples.
 //!
-//! Parsed purely as static data (zero code execution) by `kova` / `keelc`
+//! Parsed purely as static data (zero code execution) by `kova`
 //! with shared `<workspace>/kova.lock`, `.kova-cache/graph.bin`, and cross-worktree CAS.
 
 pub const workspace = Workspace {
