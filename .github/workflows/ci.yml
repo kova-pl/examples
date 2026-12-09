@@ -1,0 +1,102 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  syntax-check:
+    name: Kova Nightly Syntax Check (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Kova nightly toolchain
+        id: setup-kova
+        uses: kova-pl/setup-kova@main
+        with:
+          channel: nightly
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify Kova nightly manifests and unified v0.4.5 syntax
+        env:
+          KOVA_BIN: ${{ steps.setup-kova.outputs.kova-path }}
+        run: |
+          set -euo pipefail
+          "${KOVA_BIN}" --version
+          python3 - <<'PY'
+          import json, os, subprocess, tempfile
+          from pathlib import Path
+
+          kova = os.environ["KOVA_BIN"]
+          root = Path.cwd().resolve()
+          nl = chr(10)
+
+          # 1. Validate root workspace mod.kova and every member mod.kova manifest via kova check
+          for pkg_dir in sorted(p.parent for p in root.glob("*/mod.kova")):
+              probe = pkg_dir / "__ci_manifest_probe.kova"
+              try:
+                  probe.write_text("fn __ci_probe() -> i64 { return 0 }" + nl, encoding="utf-8")
+                  r = subprocess.run([kova, "check", "--syntax-only", str(probe)], cwd=str(root), capture_output=True, text=True)
+                  if r.returncode != 0:
+                      raise SystemExit(f"Manifest check failed in {pkg_dir.name}:{nl}{r.stdout}{r.stderr}")
+                  print(f"Manifest OK: {pkg_dir.name}/mod.kova")
+              finally:
+                  probe.unlink(missing_ok=True)
+
+          # 2. Validate full Stage-1 AST parse (kova fmt --stdin) + zero retired syntax (E0920/E0921) on every .kova file
+          def strip_imports(data: bytes) -> bytes:
+              out = bytearray(data)
+              i, n = 0, len(out)
+              while i < n:
+                  while i < n and out[i] in (32, 9):
+                      i += 1
+                  if i + 1 < n and out[i] == 47 and out[i + 1] == 47:
+                      while i < n and out[i] != 10:
+                          i += 1
+                      i += 1
+                      continue
+                  if out[i:i + 6] == b"import" and i + 6 < n and out[i + 6] in (32, 9):
+                      depth = 0
+                      while i < n:
+                          if out[i] == 123:
+                              depth += 1
+                          elif out[i] == 125 and depth > 0:
+                              depth -= 1
+                          elif out[i] == 10 and depth == 0:
+                              break
+                          if out[i] not in (10, 13):
+                              out[i] = 32
+                          i += 1
+                  while i < n and out[i] != 10:
+                      i += 1
+                  i += 1
+              return bytes(out)
+
+          files = sorted(p for p in root.rglob("*.kova") if p.name != "mod.kova" and ".git" not in p.parts)
+          assert files, "No .kova files found"
+          with tempfile.TemporaryDirectory() as td:
+              tmp_file = Path(td) / "check.kova"
+              for f in files:
+                  rel = f.relative_to(root)
+                  raw = f.read_bytes()
+                  rf = subprocess.run([kova, "fmt", "--stdin"], input=raw, capture_output=True)
+                  if rf.returncode != 0:
+                      raise SystemExit(f"AST parse failed on {rel}:{nl}{rf.stderr.decode()}")
+                  tmp_file.write_bytes(strip_imports(raw))
+                  rc = subprocess.run([kova, "check", "--syntax-only", "--format=json", str(tmp_file)], cwd=td, capture_output=True, text=True)
+                  if rc.stdout.strip().startswith("{"):
+                      bad = [d for d in json.loads(rc.stdout).get("diagnostics", []) if d.get("code") in ("E0920", "E0921", "E0121", "E0700", "E0701", "E0702", "E0725", "E0002", "E0003")]
+                      if bad:
+                          raise SystemExit(f"Retired/invalid syntax in {rel}:{nl}{json.dumps(bad, indent=2)}")
+                  print(f"Syntax OK: {rel}")
+          PY

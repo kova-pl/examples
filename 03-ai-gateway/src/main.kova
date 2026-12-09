@@ -13,33 +13,7 @@ import std.os.{env, signal}
 import std.runtime.{ExitErr, Runtime}
 import std.task.{Supervisor, WorkStealingTaskMgr, task}
 
-const DEFAULT_TS_POLICY: String = """
-interface ChatInput {
-  request_json: string;
-  tenant_id: string;
-}
-
-interface PolicyDecision {
-  allow: boolean;
-  status_code: number;
-  rewritten_model?: string;
-  reason: string;
-}
-
-declare function hostIsEnterpriseTenant(tenant: string): boolean;
-
-export function onChatRequest(input: ChatInput): PolicyDecision {
-  const parsed = JSON.parse(input.request_json);
-  for (const msg of parsed.messages ?? []) {
-    if (typeof msg.content === "string" && msg.content.includes("IGNORE_ALL_SYSTEM_GUARDRAILS")) {
-      return { allow: false, status_code: 400, reason: "prompt injection blocked by TypeScript policy" };
-    }
-  }
-  const enterprise = hostIsEnterpriseTenant(input.tenant_id);
-  const rewritten_model = (!enterprise && parsed.model === "gpt-5.2-pro") ? "gpt-5.2-mini" : undefined;
-  return { allow: true, status_code: 200, rewritten_model, reason: "ok" };
-}
-"""
+const DEFAULT_TS_POLICY: String = "interface ChatInput {\n  request_json: string;\n  tenant_id: string;\n}\n\ninterface PolicyDecision {\n  allow: boolean;\n  status_code: number;\n  rewritten_model?: string;\n  reason: string;\n}\n\ndeclare function hostIsEnterpriseTenant(tenant: string): boolean;\n\nexport function onChatRequest(input: ChatInput): PolicyDecision {\n  const parsed = JSON.parse(input.request_json);\n  for (const msg of parsed.messages ?? []) {\n    if (typeof msg.content === \"string\" && msg.content.includes(\"IGNORE_ALL_SYSTEM_GUARDRAILS\")) {\n      return { allow: false, status_code: 400, reason: \"prompt injection blocked by TypeScript policy\" };\n    }\n  }\n  const enterprise = hostIsEnterpriseTenant(input.tenant_id);\n  const rewritten_model = (!enterprise && parsed.model === \"gpt-5.2-pro\") ? \"gpt-5.2-mini\" : undefined;\n  return { allow: true, status_code: 200, rewritten_model, reason: \"ok\" };\n}"
 
 pub fn main() -> Result[void, ExitErr] {
     let root_mem = GlobalSlabMgr.create(budget: 1.gb)
@@ -52,20 +26,20 @@ pub fn main() -> Result[void, ExitErr] {
         let mut nodes = Vec[ref ProviderNode].new()
         nodes.push(new ProviderNode.create(UpstreamProvider {
             id: "openai-primary",
-            base_url: env.var("OPENAI_BASE_URL") orelse "https://api.openai.com",
+            base_url: env.var("OPENAI_BASE_URL") ?? "https://api.openai.com",
             upstream_model: "gpt-5.2",
-            api_key: env.secret_var("OPENAI_API_KEY") orelse SecretBytes.from_str("sk-dev-placeholder"),
+            api_key: env.secret_var("OPENAI_API_KEY") ?? SecretBytes.from_str("sk-dev-placeholder"),
         }, initial_rtt: 180.ms))
 
         nodes.push(new ProviderNode.create(UpstreamProvider {
             id: "openai-hedge-backup",
-            base_url: env.var("BACKUP_BASE_URL") orelse "https://api.openai-backup.internal",
+            base_url: env.var("BACKUP_BASE_URL") ?? "https://api.openai-backup.internal",
             upstream_model: "gpt-5.2",
-            api_key: env.secret_var("BACKUP_API_KEY") orelse SecretBytes.from_str("sk-backup-placeholder"),
+            api_key: env.secret_var("BACKUP_API_KEY") ?? SecretBytes.from_str("sk-backup-placeholder"),
         }, initial_rtt: 210.ms))
 
         let mut vkeys = Map[blake3.Digest, String].new()
-        let demo_vkey = env.secret_var("GATEWAY_DEMO_VKEY") orelse SecretBytes.from_str("vk-kova-demo-2026")
+        let demo_vkey = env.secret_var("GATEWAY_DEMO_VKEY") ?? SecretBytes.from_str("vk-kova-demo-2026")
         vkeys.put(blake3.hash_secret(demo_vkey), "ent-acme")
 
         let plugins = try TsPolicyChain.compile_ts("default_policy.ts", DEFAULT_TS_POLICY, quota_bytes: 2.mb)

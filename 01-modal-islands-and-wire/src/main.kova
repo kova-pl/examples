@@ -16,9 +16,9 @@ pub fn main() -> Result[void, WireErr] {
     let env = try extract_route_envelope(sample_json)
     let tok_count = try count_statsd_tokens("gateway.ttft_ms:18.5|ms|#tenant:acme".as_bytes())
 
-    println("topology=" ++ summary.root_name ++ " weight=" ++ fmt_i64(i64.from(summary.total_weight)) ++
-        " model_bytes=" ++ fmt_i64(i64.from(env.model.len())) ++
-        " statsd_tokens=" ++ fmt_i64(i64.from(tok_count)))
+    println("topology=" + summary.root_name + " weight=" + fmt_i64(i64.from(summary.total_weight)) +
+        " model_bytes=" + fmt_i64(i64.from(env.model.len())) +
+        " statsd_tokens=" + fmt_i64(i64.from(tok_count)))
 
     let _ = sessions.close_session(sid)
     return Ok(void)

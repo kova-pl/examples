@@ -52,8 +52,8 @@ pub fn main() -> Result[void, ExitErr] {
     let root_sup = Supervisor.create(max_tasks: 16384)
 
     return Runtime.boot with (mem: root_mem, task: root_sup, err: root_sup) {
-        let db_dsn = env.var("ADMIN_SQLITE_DSN") orelse "file:./admin_console.db"
-        let jwt_seed = env.secret_var("ADMIN_ED25519_SEED") orelse {
+        let db_dsn = env.var("ADMIN_SQLITE_DSN") ?? "file:./admin_console.db"
+        let jwt_seed = env.secret_var("ADMIN_ED25519_SEED") ?? {
             context.rng.random_secret_bytes(32)
         }
 
@@ -65,7 +65,7 @@ pub fn main() -> Result[void, ExitErr] {
         defer {
             // Shield final WAL passive checkpoint from sticky shutdown cancellation.
             with_cancel_shield(timeout: 3.sec) {
-                pool.exec(sql"PRAGMA wal_checkpoint(TRUNCATE)") catch |_| {}
+                pool.exec(sql"PRAGMA wal_checkpoint(TRUNCATE)") catch {}
             }
         }
 

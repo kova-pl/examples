@@ -55,7 +55,7 @@ pub struct AuthService {
 
 impl AuthService {
     pub fn create(seed: SecretBytes, access_ttl: Duration, refresh_ttl: Duration) -> Result[AuthService, AuthErr] {
-        let kp = ed25519.KeyPair.from_seed(seed) catch |_| {
+        let kp = ed25519.KeyPair.from_seed(seed) catch {
             return Err(AuthErr.InvalidSeed)
         }
         return Ok(AuthService {
@@ -68,7 +68,7 @@ impl AuthService {
 
     pub fn hash_password(self, raw: SecretBytes) -> Result[String, AuthErr] {
         let params = argon2id.Params { m_cost_kb: 19456, t_cost: 2, p_cost: 1 }
-        return argon2id.hash_encoded(raw, params) catch |_| {
+        return argon2id.hash_encoded(raw, params) catch {
             return Err(AuthErr.HashFailed)
         }
     }
@@ -94,7 +94,7 @@ impl AuthService {
         }
         let payload_bytes = json.marshal_bytes(claims)
         let sig = self.signing_key.sign(payload_bytes.as_slice())
-        let access_tok = base64.url_encode(payload_bytes.as_slice()) ++ "." ++ base64.url_encode(sig.as_bytes())
+        let access_tok = base64.url_encode(payload_bytes.as_slice()) + "." + base64.url_encode(sig.as_bytes())
 
         let raw_refresh = context.rng.random_secret_bytes(32)
         let refresh_str = base64.url_encode_secret(raw_refresh)
@@ -118,14 +118,14 @@ impl AuthService {
         let Some((b64_payload, b64_sig)) = token_view.split_once(".") else {
             return Err(AuthErr.MalformedToken)
         }
-        let payload = base64.url_decode(b64_payload) catch |_| return Err(AuthErr.MalformedToken)
-        let sig_bytes = base64.url_decode(b64_sig) catch |_| return Err(AuthErr.MalformedToken)
+        let payload = base64.url_decode(b64_payload) catch { return Err(AuthErr.MalformedToken) }
+        let sig_bytes = base64.url_decode(b64_sig) catch { return Err(AuthErr.MalformedToken) }
 
         if !self.verify_key.verify(payload.as_slice(), sig_bytes.as_slice()) {
             return Err(AuthErr.SignatureInvalid)
         }
 
-        let claims = json.unmarshal[AccessClaims](payload.as_slice()) catch |_| {
+        let claims = json.unmarshal[AccessClaims](payload.as_slice()) catch {
             return Err(AuthErr.MalformedToken)
         }
         if context.clock.wall_now().epoch_secs() >= claims.exp {
@@ -155,18 +155,18 @@ impl[Next: Service[HttpRequest, Resp = HttpResponse, Err = HttpErr]] Service[Htt
     type Err = HttpErr
 
     pub fn call(self, req: HttpRequest) -> Result[HttpResponse, HttpErr] {
-        let bearer = req.headers().bearer_token() orelse {
+        let bearer = req.headers().bearer_token() ?? {
             return Ok(HttpResponse.json_err(Status.Unauthorized, "missing Authorization Bearer header"))
         }
 
-        let principal = self.auth.verify_access_token(bearer.to_string()) catch |_| {
+        let principal = self.auth.verify_access_token(bearer.to_string()) catch {
             return Ok(HttpResponse.json_err(Status.Unauthorized, "invalid or expired access token"))
         }
 
         if !principal.role.permits(self.min_role) {
             return Ok(HttpResponse.json_err(
                 Status.Forbidden,
-                "insufficient role: required " ++ self.min_role.as_str(),
+                "insufficient role: required " + self.min_role.as_str(),
             ))
         }
 

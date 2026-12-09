@@ -28,21 +28,21 @@ impl AdminApp {
                 self.req_latency_ms.observe_ms((context.clock.monotonic_now() - t0).as_f64_ms())
             }
 
-            let input = req.decode_json[RegisterReq](max_bytes: 16.kb) catch |err| {
+            let input = req.decode_json[RegisterReq](max_bytes: 16.kb) catch err {
                 return Ok(HttpResponse.json_err(Status.BadRequest, err.to_str()))
             }
-            validate.check(input) catch |verr| {
+            validate.check(input) catch verr {
                 return Ok(HttpResponse.json_err(Status.UnprocessableEntity, verr.to_str()))
             }
 
-            let pwd_hash = self.auth.hash_password(input.password) catch |_| {
+            let pwd_hash = self.auth.hash_password(input.password) catch {
                 return Err(HttpErr.Internal)
             }
 
             let now_ms = context.clock.wall_now().epoch_millis()
             let user_id = Uuid.new_v7()
             let session_id = Uuid.new_v7()
-            let ua = (req.headers().get("user-agent") orelse "kova-client/0.4").to_string()
+            let ua = (req.headers().get("user-agent") ?? "kova-client/0.4").to_string()
 
             let tx_res = self.repo.db.in_tx(|mut tx: DbTx| -> Result[AuthTokensResp, DomainErr | AuthErr | DbErr] {
                 let existing = try self.repo.count_users_tx(mut tx)
@@ -85,7 +85,7 @@ impl AdminApp {
                 })
             })
 
-            let resp_dto = tx_res catch |err| {
+            let resp_dto = tx_res catch err {
                 return match err {
                     DomainErr.AccountAlreadyExists => Ok(HttpResponse.json_err(Status.Conflict, "email or username already exists")),
                     _ => Err(HttpErr.Internal),
@@ -100,12 +100,12 @@ impl AdminApp {
     /// POST /api/v1/auth/login
     pub fn handle_login(self, req: HttpRequest) -> Result[HttpResponse, HttpErr] {
         with (trace: context.trace.span("admin.auth.login", method: "POST")) {
-            let input = req.decode_json[LoginReq](max_bytes: 16.kb) catch |err| {
+            let input = req.decode_json[LoginReq](max_bytes: 16.kb) catch err {
                 return Ok(HttpResponse.json_err(Status.BadRequest, err.to_str()))
             }
 
-            let row_opt = self.repo.find_by_account(input.account) catch |_| return Err(HttpErr.ServiceUnavailable)
-            let row = row_opt orelse {
+            let row_opt = self.repo.find_by_account(input.account) catch { return Err(HttpErr.ServiceUnavailable) }
+            let row = row_opt ?? {
                 return Ok(HttpResponse.json_err(Status.Unauthorized, "invalid account or password"))
             }
 
@@ -114,18 +114,18 @@ impl AdminApp {
                 return Ok(HttpResponse.json_err(Status.Unauthorized, "invalid account or password"))
             }
 
-            let user_view = row.to_view() catch |_| return Err(HttpErr.Internal)
+            let user_view = row.to_view() catch { return Err(HttpErr.Internal) }
             if user_view.disabled {
                 return Ok(HttpResponse.json_err(Status.Forbidden, "account has been disabled"))
             }
 
             let session_id = Uuid.new_v7()
-            let ua = (req.headers().get("user-agent") orelse "kova-client/0.4").to_string()
-            let issued = self.auth.issue_token_pair(user_view, session_id) catch |_| return Err(HttpErr.Internal)
+            let ua = (req.headers().get("user-agent") ?? "kova-client/0.4").to_string()
+            let issued = self.auth.issue_token_pair(user_view, session_id) catch { return Err(HttpErr.Internal) }
 
             self.repo.db.in_tx(|mut tx: DbTx| -> Result[void, DbErr] {
                 return self.repo.create_session_tx(mut tx, session_id, user_view.id, issued.refresh_blake3, ua, issued.refresh_exp_ms)
-            }) catch |_| {
+            }) catch {
                 return Err(HttpErr.ServiceUnavailable)
             }
 
@@ -136,7 +136,7 @@ impl AdminApp {
             let uid = user_view.id
             Supervisor.spawn_detached(trace_link: span_link, move || {
                 context.trace.debug(log"recorded async login telemetry user_id={uid}")
-            }) catch |spawn_err| {
+            }) catch spawn_err {
                 context.trace.warn(log"detached telemetry queue saturated err={spawn_err}")
             }
 
@@ -151,18 +151,18 @@ impl AdminApp {
 
     /// POST /api/v1/auth/refresh -- Single-use refresh token rotation preventing replay attacks.
     pub fn handle_refresh(self, req: HttpRequest) -> Result[HttpResponse, HttpErr] {
-        let input = req.decode_json[RefreshReq](max_bytes: 8.kb) catch |err| {
+        let input = req.decode_json[RefreshReq](max_bytes: 8.kb) catch err {
             return Ok(HttpResponse.json_err(Status.BadRequest, err.to_str()))
         }
 
         let now_ms = context.clock.wall_now().epoch_millis()
         let token_hash = self.auth.hash_refresh_token(input.refresh_token)
-        let ua = (req.headers().get("user-agent") orelse "kova-client/0.4").to_string()
+        let ua = (req.headers().get("user-agent") ?? "kova-client/0.4").to_string()
 
         let rotated = self.repo.db.in_tx(|mut tx: DbTx| -> Result[AuthTokensResp, DbErr | DomainErr | AuthErr] {
             let uid = try self.repo.consume_refresh_token_tx(mut tx, token_hash, now_ms)
             let row_opt = try self.repo.find_by_id(uid)
-            let row = row_opt orelse return Err(DomainErr.UserNotFound)
+            let row = row_opt ?? { return Err(DomainErr.UserNotFound) }
             let view = try row.to_view()
             if view.disabled {
                 return Err(DomainErr.AccountDisabled)
@@ -191,34 +191,34 @@ impl AdminApp {
 
     /// GET /api/v1/me -- Reads typed `AuthPrincipal` from `AUTH_KEY` scoped slot.
     pub fn handle_me(self, _req: HttpRequest) -> Result[HttpResponse, HttpErr] {
-        let principal = context.get(AUTH_KEY) orelse {
+        let principal = context.get(AUTH_KEY) ?? {
             return Ok(HttpResponse.json_err(Status.Unauthorized, "unauthenticated"))
         }
-        let row_opt = self.repo.find_by_id(principal.user_id) catch |_| return Err(HttpErr.ServiceUnavailable)
-        let row = row_opt orelse return Ok(HttpResponse.json_err(Status.NotFound, "user not found"))
-        let view = row.to_view() catch |_| return Err(HttpErr.Internal)
+        let row_opt = self.repo.find_by_id(principal.user_id) catch { return Err(HttpErr.ServiceUnavailable) }
+        let row = row_opt ?? { return Ok(HttpResponse.json_err(Status.NotFound, "user not found")) }
+        let view = row.to_view() catch { return Err(HttpErr.Internal) }
         return Ok(HttpResponse.json(Status.Ok, view))
     }
 
     /// POST /api/v1/auth/logout
     pub fn handle_logout(self, _req: HttpRequest) -> Result[HttpResponse, HttpErr] {
-        let principal = context.get(AUTH_KEY) orelse {
+        let principal = context.get(AUTH_KEY) ?? {
             return Ok(HttpResponse.json_err(Status.Unauthorized, "unauthenticated"))
         }
         let now_ms = context.clock.wall_now().epoch_millis()
-        self.repo.revoke_session(principal.session_id, now_ms) catch |_| return Err(HttpErr.Internal)
+        self.repo.revoke_session(principal.session_id, now_ms) catch { return Err(HttpErr.Internal) }
         return Ok(HttpResponse.no_content())
     }
 
     /// GET /api/v1/admin/users
     pub fn handle_list_users(self, req: HttpRequest) -> Result[HttpResponse, HttpErr] {
-        let limit = req.query_u32("limit") orelse 20
-        let offset = req.query_u32("offset") orelse 0
+        let limit = req.query_u32("limit") ?? 20
+        let offset = req.query_u32("offset") ?? 0
 
-        let rows = self.repo.list_users(limit, offset) catch |_| return Err(HttpErr.ServiceUnavailable)
+        let rows = self.repo.list_users(limit, offset) catch { return Err(HttpErr.ServiceUnavailable) }
         let mut out = Vec[UserView].new()
         for r in rows {
-            let v = r.to_view() catch |_| return Err(HttpErr.Internal)
+            let v = r.to_view() catch { return Err(HttpErr.Internal) }
             out.push(v)
         }
         return Ok(HttpResponse.json(Status.Ok, out))
@@ -226,23 +226,23 @@ impl AdminApp {
 
     /// PATCH /api/v1/admin/users/{id} -- Updates role or disabled flag and appends audit record atomically.
     pub fn handle_patch_user(self, req: HttpRequest) -> Result[HttpResponse, HttpErr] {
-        let actor = context.get(AUTH_KEY) orelse {
+        let actor = context.get(AUTH_KEY) ?? {
             return Ok(HttpResponse.json_err(Status.Unauthorized, "unauthenticated"))
         }
-        let id_param = req.path_param("id") orelse {
+        let id_param = req.path_param("id") ?? {
             return Ok(HttpResponse.json_err(Status.BadRequest, "missing path param id"))
         }
-        let target_id = Uuid.parse(id_param.to_string()) catch |_| {
+        let target_id = Uuid.parse(id_param.to_string()) catch {
             return Ok(HttpResponse.json_err(Status.BadRequest, "invalid uuid"))
         }
 
-        let patch_req = req.decode_json[UpdateUserPatchReq](max_bytes: 8.kb) catch |err| {
+        let patch_req = req.decode_json[UpdateUserPatchReq](max_bytes: 8.kb) catch err {
             return Ok(HttpResponse.json_err(Status.BadRequest, err.to_str()))
         }
 
-        let current_opt = self.repo.find_by_id(target_id) catch |_| return Err(HttpErr.ServiceUnavailable)
-        let current_row = current_opt orelse return Ok(HttpResponse.json_err(Status.NotFound, "target user not found"))
-        let current = current_row.to_view() catch |_| return Err(HttpErr.Internal)
+        let current_opt = self.repo.find_by_id(target_id) catch { return Err(HttpErr.ServiceUnavailable) }
+        let current_row = current_opt ?? { return Ok(HttpResponse.json_err(Status.NotFound, "target user not found")) }
+        let current = current_row.to_view() catch { return Err(HttpErr.Internal) }
 
         let next_role = match patch_req.role {
             .Value(r) => r,
@@ -262,7 +262,7 @@ impl AdminApp {
             try self.repo.update_user_tx(mut tx, target_id, next_role, next_disabled, now_ms)
             try self.repo.append_audit_tx(mut tx, actor.user_id, "admin.patch_user", target_id, detail, now_ms)
             return Ok(void)
-        }) catch |_| {
+        }) catch {
             return Err(HttpErr.Internal)
         }
 

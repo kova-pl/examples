@@ -31,23 +31,23 @@ pub fn main() -> Result[void, ExitErr] {
         let matches = try app.parse_env()
 
         if let Some(sub) = matches.subcommand_matches("verify") {
-            let manifest_path = sub.get_str("manifest") orelse "release.toml"
-            let bundle_path = sub.get_str("bundle") orelse return Err(ExitErr.Usage)
+            let manifest_path = sub.get_str("manifest") ?? "release.toml"
+            let bundle_path = sub.get_str("bundle") ?? { return Err(ExitErr.Usage) }
 
             let raw_toml = try context.fs.read_to_string_bounded(manifest_path, max_bytes: 256.kb)
-            let manifest = decode_release_manifest(raw_toml) catch |_| return Err(ExitErr.Config)
+            let manifest = decode_release_manifest(raw_toml) catch { return Err(ExitErr.Config) }
             let archive = try context.fs.read_bounded(bundle_path, max_bytes: 128.mb)
 
-            let verified_entries = verify_tar_zst_archive(archive.as_slice(), manifest.limits) catch |_| {
+            let verified_entries = verify_tar_zst_archive(archive.as_slice(), manifest.limits) catch {
                 return Err(ExitErr.VerificationFailed)
             }
-            println("verified bundle=" ++ bundle_path ++ " entries=" ++ fmt_i64(i64.from(verified_entries)))
+            println("verified bundle=" + bundle_path + " entries=" + fmt_i64(i64.from(verified_entries)))
             return Ok(void)
         }
 
         if let Some(sub) = matches.subcommand_matches("unpack") {
-            let archive_path = sub.get_str("archive") orelse return Err(ExitErr.Usage)
-            let out_path = sub.get_str("out-dir") orelse return Err(ExitErr.Usage)
+            let archive_path = sub.get_str("archive") ?? { return Err(ExitErr.Usage) }
+            let out_path = sub.get_str("out-dir") ?? { return Err(ExitErr.Usage) }
 
             let limits = PackLimitsCfg {
                 max_output_mb: build_cfg.default_max_mb,
@@ -56,10 +56,10 @@ pub fn main() -> Result[void, ExitErr] {
             }
             let raw_zip = try context.fs.read_bounded(archive_path, max_bytes: 128.mb)
             let target_dir = try context.fs.open_dir_create(out_path)
-            let count = extract_confined_zip(target_dir, raw_zip.as_slice(), limits) catch |_| {
+            let count = extract_confined_zip(target_dir, raw_zip.as_slice(), limits) catch {
                 return Err(ExitErr.VerificationFailed)
             }
-            println("extracted files=" ++ fmt_i64(i64.from(count)) ++ " into " ++ out_path)
+            println("extracted files=" + fmt_i64(i64.from(count)) + " into " + out_path)
             return Ok(void)
         }
 

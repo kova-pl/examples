@@ -45,7 +45,9 @@ pub struct TopologySummary {
 
 /// Single read-only function accepting `ref RouteNode` (supertype of both `ref mut` and `ref frozen`).
 /// Compiles to a single `.bmeta` signature and a single machine-code body.
-@pure @no_alloc @no_suspend
+@pure
+@no_alloc
+@no_suspend
 pub fn compute_subtree_weight(node: ref RouteNode) -> u64 {
     let mut sum = u64.from(node.weight)
     for child in node.edges {
@@ -110,7 +112,7 @@ pub fn summarize_frozen_topology(topo: ref FrozenIsland[TopologyRoot]) -> Topolo
                 }
             }
 
-            let label = entry.name ++ "@rev-" ++ fmt_i64(i64.from(root.revision))
+            let label = entry.name + "@rev-" + fmt_i64(i64.from(root.revision))
             let dto = TopologySummary {
                 revision: root.revision,
                 root_name: label,
@@ -155,7 +157,9 @@ impl SessionTable {
         return self.slots.remove(h)
     }
 
-    @pure @no_alloc @no_suspend
+    @pure
+    @no_alloc
+    @no_suspend
     pub fn get(self, h: Handle[SessionTag]) -> Option[SessionEntry] {
         return self.slots.get(h)
     }

@@ -41,17 +41,17 @@ pub enum ConfigErr {
 /// Subshell expansion syntax (`$(...)` or unescaped backticks) fails deterministically.
 @pure
 pub fn load_hermetic_env(raw_dotenv: String) -> Result[EnvSnapshot, ConfigErr] {
-    let doc: DotenvDoc = parse_dotenv(raw_dotenv) catch |err| {
+    let doc: DotenvDoc = parse_dotenv(raw_dotenv) catch err {
         return Err(ConfigErr.Dotenv(err))
     }
-    return doc.to_env_snapshot() catch |err| {
+    return doc.to_env_snapshot() catch err {
         return Err(ConfigErr.Dotenv(err))
     }
 }
 
 @pure
 pub fn decode_release_manifest(raw_toml: String) -> Result[ReleaseManifest, ConfigErr] {
-    return toml.decode[ReleaseManifest](raw_toml) catch |err| {
+    return toml.decode[ReleaseManifest](raw_toml) catch err {
         return Err(ConfigErr.Toml(err.message()))
     }
 }
@@ -60,7 +60,7 @@ pub fn decode_release_manifest(raw_toml: String) -> Result[ReleaseManifest, Conf
 @pure
 pub fn render_safe_bom_csv(rows: []BomRecord) -> Result[Bytes, ConfigErr] {
     let opts = CsvWriteOptions.safe_spreadsheet()
-    return csv_encode_rows[BomRecord](rows, opts) catch |err| {
+    return csv_encode_rows[BomRecord](rows, opts) catch err {
         return Err(ConfigErr.Csv(err.message()))
     }
 }
