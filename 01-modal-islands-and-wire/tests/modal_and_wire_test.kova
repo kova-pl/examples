@@ -4,7 +4,8 @@ package wire_demo
 
 import std.testing.{Bench, black_box, expect_eq}
 
-test "FrozenIsland summary and generational SlotMap handle prevent stale ABA access" {
+@test("FrozenIsland summary and generational SlotMap handle prevent stale ABA access")
+fn __test_01_modal_islands_and_wire_tests_modal_and_wire_test_0_2() -> void {
     let topo = compile_frozen_topology(revision: 42)
     let summary = summarize_frozen_topology(&topo)
     try expect_eq(summary.revision, 42)
@@ -21,7 +22,8 @@ test "FrozenIsland summary and generational SlotMap handle prevent stale ABA acc
     try expect_eq(table.record_bytes(h1, 128), false)
 }
 
-test "bitpack HTTP/2 header, zero-DOM JsonProject, and comptime DFA lexer" {
+@test("bitpack HTTP/2 header, zero-DOM JsonProject, and comptime DFA lexer")
+fn __test_01_modal_islands_and_wire_tests_modal_and_wire_test_0_3() -> void {
     // 9-byte PING header (len=8, kind=0x06, flags=0x01, stream_id=0) + 8-byte payload
     let raw_ping: [17]u8 = [0, 0, 8, 6, 1, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]
     let frame = try decode_h2_frame(raw_ping[0..17])
@@ -29,7 +31,7 @@ test "bitpack HTTP/2 header, zero-DOM JsonProject, and comptime DFA lexer" {
     try expect_eq(frame.flags, 1)
     try expect_eq(frame.payload.len(), 8)
 
-    let raw_json = "{"noise":{"deep":[true,false,null]},"tenant":{"id":"t-99"},"request":{"model":"claude-4"}}".as_bytes()
+    let raw_json = "{\"noise\":{\"deep\":[true,false,null]},\"tenant\":{\"id\":\"t-99\"},\"request\":{\"model\":\"claude-4\"}}".as_bytes()
     let projected = try extract_route_envelope(raw_json)
     try expect_eq(projected.tenant_id == "t-99".as_bytes(), true)
     try expect_eq(projected.model == "claude-4".as_bytes(), true)
@@ -39,11 +41,11 @@ test "bitpack HTTP/2 header, zero-DOM JsonProject, and comptime DFA lexer" {
 }
 
 fuzz "HTTP/2 bitpack frame decoder never traps on arbitrary wire bytes" (raw: []u8) {
-    let _ = decode_h2_frame(raw) catch |_| { return }
+    let _ = decode_h2_frame(raw) catch { return }
 }
 
 bench "zero-DOM JsonProject route extraction over 1 KiB envelope" (b: Bench) {
-    let payload = "{"tenant":{"id":"org-prod"},"padding":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","request":{"model":"gpt-5.2","priority":2}}".as_bytes()
+    let payload = "{\"tenant\":{\"id\":\"org-prod\"},\"padding\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\",\"request\":{\"model\":\"gpt-5.2\",\"priority\":2}}".as_bytes()
     b.iter(|| {
         black_box(extract_route_envelope(payload))
     })

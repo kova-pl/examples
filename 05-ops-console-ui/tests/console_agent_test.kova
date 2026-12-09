@@ -6,7 +6,8 @@ import std.config.SecretString
 import std.testing.{expect_eq}
 import std.ui.{ChangeMeta, ChangeSource, SimWindow, UiKey}
 
-test "AgentBridge snapshot redacts @sensitive fields and undo_source(.Agent) preserves human edits" {
+@test("AgentBridge snapshot redacts @sensitive fields and undo_source(.Agent) preserves human edits")
+fn __test_05_ops_console_ui_tests_console_agent_test_0_1() -> void {
     let mut model = ConsoleModel.create(sample_fleet(), SecretString.from_str("vk-top-secret-999"))
     using let mut sim_win = SimWindow.mount(render_console_view(&model))
 

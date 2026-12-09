@@ -8,10 +8,9 @@ import std.compress.{TarArchiveEntry, TarEntryKind}
 import std.dotenv.DotenvErrKind
 import std.testing.{expect_eq}
 
-test "std.dotenv rejects subshell expansion syntax without mutating process environment" {
-    let untrusted_dotenv = "RELEASE_CHANNEL=stable
-BUILD_TAG="$(hostname)"
-"
+@test("std.dotenv rejects subshell expansion syntax without mutating process environment")
+fn __test_04_safe_pack_cli_tests_pack_security_test_0_1() -> void {
+    let untrusted_dotenv = "RELEASE_CHANNEL=stable\nBUILD_TAG=\"$(hostname)\"\n"
     let rejected = match load_hermetic_env(untrusted_dotenv) {
         Err(ConfigErr.Dotenv(err)) => err.kind == DotenvErrKind.CommandSubstitutionForbidden,
         _ => false,
@@ -19,7 +18,8 @@ BUILD_TAG="$(hostname)"
     try expect_eq(rejected, true)
 }
 
-test "safe_spreadsheet CSV writer neutralizes leading spreadsheet formula prefixes" {
+@test("safe_spreadsheet CSV writer neutralizes leading spreadsheet formula prefixes")
+fn __test_04_safe_pack_cli_tests_pack_security_test_0_2() -> void {
     let rows: [1]BomRecord = [
         BomRecord {
             path: "=SUM(A1:A2)",
@@ -33,7 +33,8 @@ test "safe_spreadsheet CSV writer neutralizes leading spreadsheet formula prefix
     try expect_eq(text.contains("'=SUM"), true)
 }
 
-test "pure-Kova Tar + Zstd bundle round-trips cleanly under bounded DecompressLimits" {
+@test("pure-Kova Tar + Zstd bundle round-trips cleanly under bounded DecompressLimits")
+fn __test_04_safe_pack_cli_tests_pack_security_test_0_3() -> void {
     let out_dir = try context.fs.open_dir_create("dist")
     let payload = Bytes.owned_from_slice("kova-release-binary-payload-v0.4.0".as_bytes())
     let entries: [1]TarArchiveEntry = [

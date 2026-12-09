@@ -2,7 +2,7 @@
 
 pub const mod_info = Mod {
     name: "ai_gateway",
-    fingerprint: 0x3f72_d9184b20c6a1,
+    fingerprint: 0x3f72_d918abad7dbe,
     version: "0.1.0",
     kova: "0.4.0",
     capabilities: [.net, .env],

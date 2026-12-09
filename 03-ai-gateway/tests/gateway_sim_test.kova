@@ -11,26 +11,19 @@ import std.obs.metrics.Registry
 import std.testing.{expect_eq, sim}
 import std.time
 
-test.sim "hedged routing beats a 900ms primary latency spike in ~240ms virtual time" (u: sim.Universe) {
+@test("hedged routing beats a 900ms primary latency spike in ~240ms virtual time")
+fn sim_hedged_routing_spike(u: sim.Universe) -> void {
     let mut slow_router = Router.new()
     slow_router.post("/v1/chat/completions", |_| {
         try time.sleep(900.ms)
-        return Ok(HttpResponse.json_raw(Status.Ok, """{
-            "id":"chatcmpl-slow","model":"gpt-5.2","provider_id":"slow",
-            "choices":[{"index":0,"message":{"role":"assistant","content":"from-slow"},"finish_reason":"stop"}],
-            "usage":{"prompt_tokens":8,"completion_tokens":4,"total_tokens":12}
-        }"""))
+        return Ok(HttpResponse.json_raw(Status.Ok, "{ \"id\":\"chatcmpl-slow\",\"model\":\"gpt-5.2\",\"provider_id\":\"slow\", \"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"from-slow\"},\"finish_reason\":\"stop\"}], \"usage\":{\"prompt_tokens\":8,\"completion_tokens\":4,\"total_tokens\":12} }"))
     })
     using let mut slow_up = try TestServer.start_in(u, slow_router)
 
     let mut fast_router = Router.new()
     fast_router.post("/v1/chat/completions", |_| {
         try time.sleep(40.ms)
-        return Ok(HttpResponse.json_raw(Status.Ok, """{
-            "id":"chatcmpl-fast","model":"gpt-5.2","provider_id":"fast",
-            "choices":[{"index":0,"message":{"role":"assistant","content":"from-hedged-backup"},"finish_reason":"stop"}],
-            "usage":{"prompt_tokens":8,"completion_tokens":4,"total_tokens":12}
-        }"""))
+        return Ok(HttpResponse.json_raw(Status.Ok, "{ \"id\":\"chatcmpl-fast\",\"model\":\"gpt-5.2\",\"provider_id\":\"fast\", \"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"from-hedged-backup\"},\"finish_reason\":\"stop\"}], \"usage\":{\"prompt_tokens\":8,\"completion_tokens\":4,\"total_tokens\":12} }"))
     })
     using let mut fast_up = try TestServer.start_in(u, fast_router)
 
@@ -91,21 +84,15 @@ test.sim "hedged routing beats a 900ms primary latency spike in ~240ms virtual t
     try expect_eq(elapsed < 300.ms, true)
 }
 
-test "std.err.isolate contains a runaway TypeScript allocation bomb within its 256 KiB scratch island" {
-    let bomb_ts = """
-    export function onChatRequest(_input: unknown) {
-      const chunks: string[] = [];
-      while (true) {
-        chunks.push("x".repeat(65536));
-      }
-    }
-    """
+@test("std.err.isolate contains a runaway TypeScript allocation bomb within its 256 KiB scratch island")
+fn __test_03_ai_gateway_tests_gateway_sim_test_0_1() -> void {
+    let bomb_ts = "export function onChatRequest(_input: unknown) { const chunks: string[] = []; while (true) { chunks.push(\"x\".repeat(65536)); } }"
     let chain = try TsPolicyChain.compile_ts("bomb.ts", bomb_ts, quota_bytes: 256.kb)
     let req = ChatCompletionReq {
         model: "gpt-5.2",
         messages: Vec[ChatMessage].new(),
     }
-    let res = chain.evaluate_request(req, "{"model":"gpt-5.2","messages":[]}", "tenant-rogue")
+    let res = chain.evaluate_request(req, "{\"model\":\"gpt-5.2\",\"messages\":[]}", "tenant-rogue")
     let trapped_quota = match res {
         Err(PluginFault.QuotaExceeded) => true,
         _ => false,

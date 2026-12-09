@@ -35,7 +35,7 @@ pub fn create_tar_zst_bundle(
     let mut bom_rows = Vec[BomRecord].with_capacity(entries.len())
 
     for entry in entries {
-        tar_writer.append_entry(entry) catch |err| return Err(PackErr.Archive(err))
+        tar_writer.append_entry(entry) catch err { return Err(PackErr.Archive(err)) }
         let digest = blake3.hash(entry.data.as_slice()).to_hex()
         bom_rows.push(BomRecord {
             path: entry.path,
@@ -44,28 +44,28 @@ pub fn create_tar_zst_bundle(
         })
     }
 
-    let raw_tar: ByteBuffer = tar_writer.finish() catch |err| return Err(PackErr.Archive(err))
+    let raw_tar: ByteBuffer = tar_writer.finish() catch err { return Err(PackErr.Archive(err)) }
     defer raw_tar.destroy()
 
-    let compressed = zstd_compress(raw_tar.as_slice(), level: 3) catch |err| {
+    let compressed = zstd_compress(raw_tar.as_slice(), level: 3) catch err {
         return Err(PackErr.Archive(err))
     }
 
-    let bom_csv = render_safe_bom_csv(bom_rows.as_slice()) catch |err| {
+    let bom_csv = render_safe_bom_csv(bom_rows.as_slice()) catch err {
         return Err(PackErr.Config(err))
     }
 
     with (fs: out_dir) {
-        using let mut af = AtomicFile.create(bundle_name) catch |err| return Err(PackErr.Fs(err))
-        errdefer { af.abort_if_uncommitted() catch |_| {} }
+        using let mut af = AtomicFile.create(bundle_name) catch err { return Err(PackErr.Fs(err)) }
+        errdefer { af.abort_if_uncommitted() catch {} }
 
-        af.write_all(compressed.as_slice()) catch |err| return Err(PackErr.Fs(err))
-        af.commit() catch |err| return Err(PackErr.Fs(err))
+        af.write_all(compressed.as_slice()) catch err { return Err(PackErr.Fs(err)) }
+        af.commit() catch err { return Err(PackErr.Fs(err)) }
 
-        using let mut bom_af = AtomicFile.create(bundle_name ++ ".bom.csv") catch |err| return Err(PackErr.Fs(err))
-        errdefer { bom_af.abort_if_uncommitted() catch |_| {} }
-        bom_af.write_all(bom_csv.as_slice()) catch |err| return Err(PackErr.Fs(err))
-        bom_af.commit() catch |err| return Err(PackErr.Fs(err))
+        using let mut bom_af = AtomicFile.create(bundle_name + ".bom.csv") catch err { return Err(PackErr.Fs(err)) }
+        errdefer { bom_af.abort_if_uncommitted() catch {} }
+        bom_af.write_all(bom_csv.as_slice()) catch err { return Err(PackErr.Fs(err)) }
+        bom_af.commit() catch err { return Err(PackErr.Fs(err)) }
     }
 
     return Ok(BundleSummary {
@@ -90,22 +90,22 @@ pub fn extract_confined_zip(
         max_entries: usize.from(cfg.max_entries),
     }
 
-    let mut reader = ZipReader.open_confined(zip_bytes, limits) catch |err| {
+    let mut reader = ZipReader.open_confined(zip_bytes, limits) catch err {
         return Err(PackErr.Archive(err))
     }
     defer reader.destroy()
 
     let mut extracted: usize = 0
     with (fs: dest_dir) {
-        while let Some(entry) = (reader.next_entry() catch |err| return Err(PackErr.Archive(err))) {
+        while let Some(entry) = (reader.next_entry() catch err { return Err(PackErr.Archive(err)) }) {
             defer entry.destroy()
             if entry.is_dir() {
-                context.fs.create_dir_all_confined(entry.safe_rel_path()) catch |err| return Err(PackErr.Fs(err))
+                context.fs.create_dir_all_confined(entry.safe_rel_path()) catch err { return Err(PackErr.Fs(err)) }
             } else {
-                using let mut af = AtomicFile.create(entry.safe_rel_path()) catch |err| return Err(PackErr.Fs(err))
-                errdefer { af.abort_if_uncommitted() catch |_| {} }
-                af.write_all(entry.data.as_slice()) catch |err| return Err(PackErr.Fs(err))
-                af.commit() catch |err| return Err(PackErr.Fs(err))
+                using let mut af = AtomicFile.create(entry.safe_rel_path()) catch err { return Err(PackErr.Fs(err)) }
+                errdefer { af.abort_if_uncommitted() catch {} }
+                af.write_all(entry.data.as_slice()) catch err { return Err(PackErr.Fs(err)) }
+                af.commit() catch err { return Err(PackErr.Fs(err)) }
                 extracted += 1
             }
         }
@@ -122,16 +122,16 @@ pub fn verify_tar_zst_archive(archive_bytes: []u8, cfg: PackLimitsCfg) -> Result
         max_entries: usize.from(cfg.max_entries),
     }
 
-    let tar_raw = zstd_decompress_bounded(archive_bytes, limits) catch |err| {
+    let tar_raw = zstd_decompress_bounded(archive_bytes, limits) catch err {
         return Err(PackErr.Archive(err))
     }
-    let mut tr = TarReader.open_confined(tar_raw.as_slice(), limits) catch |err| {
+    let mut tr = TarReader.open_confined(tar_raw.as_slice(), limits) catch err {
         return Err(PackErr.Archive(err))
     }
     defer tr.destroy()
 
     let mut count: usize = 0
-    while let Some(item) = (tr.next_entry() catch |err| return Err(PackErr.Archive(err))) {
+    while let Some(item) = (tr.next_entry() catch err { return Err(PackErr.Archive(err)) }) {
         item.destroy()
         count += 1
     }

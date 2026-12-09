@@ -10,7 +10,8 @@ import std.sql.Pool
 import std.testing.{ManualClock, expect_eq, sim}
 import x.sqlite.sqlite_driver
 
-test "register, single-use refresh rotation, RBAC enforcement, and ManualClock token expiry" {
+@test("register, single-use refresh rotation, RBAC enforcement, and ManualClock token expiry")
+fn __test_02_admin_service_tests_admin_dst_test_0_1() -> void {
     let mut clk = ManualClock.new(start_unix_sec: 1_764_500_000)
 
     with (clock: clk.view()) {

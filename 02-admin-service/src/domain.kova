@@ -18,7 +18,9 @@ pub enum Role {
 }
 
 impl Role {
-    @pure @no_alloc @no_suspend
+    @pure
+    @no_alloc
+    @no_suspend
     pub fn as_str(self) -> String {
         return match self {
             .Admin => "admin",
@@ -27,7 +29,9 @@ impl Role {
         }
     }
 
-    @pure @no_alloc @no_suspend
+    @pure
+    @no_alloc
+    @no_suspend
     pub fn from_db(raw: String) -> Result[Role, DomainErr] {
         return match raw {
             "admin" => Ok(Role.Admin),
@@ -37,7 +41,9 @@ impl Role {
         }
     }
 
-    @pure @no_alloc @no_suspend
+    @pure
+    @no_alloc
+    @no_suspend
     pub fn permits(self, required: Role) -> bool {
         let rank = match self {
             .Admin => 3,
@@ -124,7 +130,7 @@ pub struct UserRow {
 impl UserRow {
     @pure
     pub fn to_view(self) -> Result[UserView, DomainErr] {
-        let uid = Uuid.parse(self.id) catch |_| {
+        let uid = Uuid.parse(self.id) catch {
             return Err(DomainErr.InvalidUuid(self.id))
         }
         let parsed_role = try Role.from_db(self.role)

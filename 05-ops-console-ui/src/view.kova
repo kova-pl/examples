@@ -39,8 +39,8 @@ pub fn render_console_view(model: ref ConsoleModel) -> ViewNode {
                         cells: [
                             Text.body(row.provider_id),
                             Text.mono(row.region),
-                            Text.mono(fmt_i64(i64.from(row.p99_ms)) ++ " ms"),
-                            Text.mono(fmt_i64(i64.from(row.traffic_weight)) ++ "%"),
+                            Text.mono(fmt_i64(i64.from(row.p99_ms)) + " ms"),
+                            Text.mono(fmt_i64(i64.from(row.traffic_weight)) + "%"),
                         ],
                     )
                 },

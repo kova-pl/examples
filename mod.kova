@@ -20,10 +20,10 @@ pub const workspace = Workspace {
         "05-ops-console-ui",
     ],
     deps: .{
-        sql: .{ package: "x/sql", version: "0.4.0" },
-        sqlite: .{ package: "x/sqlite", version: "0.4.0", options: .{ wal: true } },
-        toml: .{ package: "x/toml", version: "0.4.0" },
-        script: .{ package: "x/script", version: "0.4.0", options: .{ ts: true } },
-        ui: .{ package: "std/ui", version: "0.4.0" },
+        sql: .{ package: "kova_sql", version: "0.4.0" },
+        sqlite: .{ package: "kova_sqlite", version: "0.4.0", options: .{ wal: true } },
+        toml: .{ package: "kova_toml", version: "0.4.0" },
+        script: .{ package: "kova_script", version: "0.4.0", options: .{ ts: true } },
+        ui: .{ package: "kova_ui", version: "0.4.0" },
     },
 }

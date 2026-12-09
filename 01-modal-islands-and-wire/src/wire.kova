@@ -28,11 +28,14 @@ pub enum FrameKind {
 /// RFC 9113 HTTP/2 9-byte frame header (24 + 8 + 8 + 1 + 31 = 72 bits = 9 bytes).
 @repr(.bitpack_be)
 pub struct Http2FrameHdr {
-    @bits(24) pub length: u32,
+    @bits(24)
+    pub length: u32,
     pub kind: FrameKind,
     pub flags: u8,
-    @bits(1) pub reserved: u8,
-    @bits(31) pub stream_id: u32,
+    @bits(1)
+    pub reserved: u8,
+    @bits(31)
+    pub stream_id: u32,
 }
 
 @view
@@ -54,7 +57,9 @@ pub enum WireErr {
 
 /// Decodes a single HTTP/2 frame from `raw` with zero heap allocations.
 /// Unknown `FrameKind` discriminants on the wire automatically fail the typed enum guard.
-@pure @no_alloc @no_suspend
+@pure
+@no_alloc
+@no_suspend
 @borrow(raw)
 pub fn decode_h2_frame(raw: []u8) -> Result[ParsedFrameView, WireErr] {
     return match raw {
@@ -90,7 +95,8 @@ pub fn decode_h2_frame(raw: []u8) -> Result[ParsedFrameView, WireErr] {
 }
 
 /// Zero-DOM streaming projection view: skips arbitrarily large unrelated JSON subtrees in place.
-@view @derive(JsonProject)
+@view
+@derive(JsonProject)
 pub struct RouteEnvelopeView {
     @json_field(path: "tenant.id")
     pub tenant_id: []u8,
@@ -102,10 +108,12 @@ pub struct RouteEnvelopeView {
     pub priority: Option[u32] = None,
 }
 
-@pure @no_alloc @no_suspend
+@pure
+@no_alloc
+@no_suspend
 @borrow(json_bytes)
 pub fn extract_route_envelope(json_bytes: []u8) -> Result[RouteEnvelopeView, WireErr] {
-    return project_slice[RouteEnvelopeView](json_bytes) catch |err| {
+    return project_slice[RouteEnvelopeView](json_bytes) catch err {
         return Err(WireErr.JsonMeta(err))
     }
 }
@@ -135,12 +143,14 @@ const STATSD_LEXER: CompiledLexer[MetricTok, 128, 24] = comptime compile_lexer[M
 )
 
 /// Counts tokens in a StatsD wire line (`api.latency:42|ms|#region:sg`) with zero heap allocation.
-@pure @no_alloc @no_suspend
+@pure
+@no_alloc
+@no_suspend
 pub fn count_statsd_tokens(line: []u8) -> Result[usize, WireErr] {
     let mut scanner = ByteScanner.new(line)
     let mut count: usize = 0
     while true {
-        let next_tok = STATSD_LEXER.next(mut scanner) catch |lex_err: LexErr| {
+        let next_tok = STATSD_LEXER.next(mut scanner) catch lex_err {
             return Err(WireErr.LexerFault(lex_err.offset))
         }
         match next_tok {

@@ -64,7 +64,9 @@ impl ConsoleModel {
     }
 
     /// Pure synchronous validator required by `W1222` (`ui-non-void-handler` zero-blocking rule).
-    @pure @no_alloc @no_suspend
+    @pure
+    @no_alloc
+    @no_suspend
     pub fn validate_weight(weight: u32) -> Result[void, String] {
         if weight > 100 {
             return Err("traffic_weight must be between 0 and 100")
